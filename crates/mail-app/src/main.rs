@@ -1,6 +1,7 @@
 //! Rusty Outlook: a native Outlook mail client. `--demo` runs on synthetic data.
 
 mod body;
+mod compose;
 mod demo;
 mod sync;
 mod view;
@@ -53,12 +54,14 @@ fn main() {
     let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
     let status = Arc::new(Mutex::new(String::new()));
     let bodies = Arc::new(Mutex::new(HashMap::new()));
+    let outbox = Arc::new(Mutex::new(None));
     let wanted = match endpoint() {
         Some(endpoint) => Some(sync::spawn(
             endpoint,
             store.clone(),
             status.clone(),
             bodies.clone(),
+            outbox.clone(),
         )),
         None => {
             demo::fill(&store, &bodies);
@@ -79,7 +82,7 @@ fn main() {
             cx.set_quit_mode(QuitMode::Explicit);
             let options = window_options(cx);
             let (_, view) = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| MailView::new(store, wanted, status, bodies, window, cx))
+                cx.new(|cx| MailView::new(store, wanted, status, bodies, outbox, window, cx))
             })
             .expect("failed to open the window");
             // The sync thread writes the cache; read it again now and then.

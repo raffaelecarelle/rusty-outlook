@@ -7,15 +7,17 @@ use std::sync::Arc;
 use app_base::theme;
 use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use graph::NewMail;
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sync::{Bodies, Request, Status, Target};
+use crate::compose;
+use crate::sync::{Bodies, Outbox, Request, Status, Target};
 
 const LIST_LIMIT: usize = 200;
 const TITLE_BAR_HEIGHT: f32 = 48.;
@@ -35,6 +37,23 @@ fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+#[derive(Clone, Copy)]
+enum ComposeKind {
+    Blank,
+    Reply,
+    Forward,
+}
+
+/// The message being written; it replaces the reading pane.
+struct Compose {
+    title: &'static str,
+    to: Entity<InputState>,
+    subject: Entity<InputState>,
+    body: Entity<TextareaState>,
+    sending: bool,
+    error: Option<String>,
+}
+
 pub struct MailView {
     store: Arc<Store>,
     folders: Vec<MailFolderRecord>,
@@ -51,6 +70,8 @@ pub struct MailView {
     /// What the search box holds: the open folder shows only the messages that match.
     query: String,
     _search: Subscription,
+    outbox: Outbox,
+    compose: Option<Compose>,
 }
 
 impl MailView {
@@ -59,6 +80,7 @@ impl MailView {
         wanted: Option<UnboundedSender<Request>>,
         status: Status,
         bodies: Bodies,
+        outbox: Outbox,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -78,6 +100,8 @@ impl MailView {
             search,
             query: String::new(),
             _search: subscription,
+            outbox,
+            compose: None,
         };
         view.load();
         view
@@ -128,10 +152,256 @@ impl MailView {
         if full {
             self.load();
         }
-        if full || bodies != self.seen_bodies {
+        let mut sent = false;
+        if self.compose.as_ref().is_some_and(|compose| compose.sending) {
+            let result = self.outbox.lock().ok().and_then(|mut outbox| outbox.take());
+            let finished = result.is_some();
+            match result {
+                Some(Ok(())) => self.compose = None,
+                Some(Err(error)) => {
+                    if let Some(compose) = &mut self.compose {
+                        compose.sending = false;
+                        compose.error = Some(error);
+                    }
+                }
+                None => {}
+            }
+            sent = finished;
+        }
+        if full || sent || bodies != self.seen_bodies {
             cx.notify();
         }
         self.seen_bodies = bodies;
+    }
+
+    /// The text of a message to quote: its body when loaded, else the preview.
+    fn original_text(&self, message: &MailMessageRecord) -> String {
+        let loaded = self
+            .bodies
+            .lock()
+            .ok()
+            .and_then(|bodies| bodies.get(&message.id).cloned());
+        match loaded {
+            Some(Ok(text)) => text,
+            _ => message.preview.clone(),
+        }
+    }
+
+    fn open_compose(&mut self, kind: ComposeKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            return;
+        }
+        let source = self
+            .messages
+            .iter()
+            .find(|message| Some(&message.id) == self.selected.as_ref())
+            .cloned();
+        let (title, to, subject, text) = match (kind, &source) {
+            (ComposeKind::Blank, _) => ("New message", String::new(), String::new(), String::new()),
+            (ComposeKind::Reply, Some(message)) => (
+                "Reply",
+                message.from_address.clone().unwrap_or_default(),
+                compose::reply_subject(&message.subject),
+                compose::reply_text(
+                    &sender_name(message),
+                    &long_date(message.received_at),
+                    &self.original_text(message),
+                ),
+            ),
+            (ComposeKind::Forward, Some(message)) => (
+                "Forward",
+                String::new(),
+                compose::forward_subject(&message.subject),
+                compose::forward_text(
+                    &sender_name(message),
+                    &long_date(message.received_at),
+                    &message.subject,
+                    &self.original_text(message),
+                ),
+            ),
+            // Reply and Forward need a message.
+            _ => return,
+        };
+        let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name@example.com, …"));
+        to_input.update(cx, |input, cx| input.set_value(to, window, cx));
+        let subject_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a subject"));
+        subject_input.update(cx, |input, cx| input.set_value(subject, window, cx));
+        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(10, 30));
+        body.update(cx, |input, cx| input.set_value(text, window, cx));
+        match kind {
+            ComposeKind::Reply => body.update(cx, |input, cx| input.focus(window, cx)),
+            _ => to_input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+        self.compose = Some(Compose {
+            title,
+            to: to_input,
+            subject: subject_input,
+            body,
+            sending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn send_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(compose) = &self.compose else {
+            return;
+        };
+        if compose.sending {
+            return;
+        }
+        let to = compose.to.read(cx).value().to_string();
+        let subject = compose.subject.read(cx).value().to_string();
+        let body = compose.body.read(cx).value().to_string();
+        let to = match compose::recipients(&to) {
+            Ok(to) => to,
+            Err(error) => {
+                if let Some(compose) = &mut self.compose {
+                    compose.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let draft = NewMail {
+            subject,
+            body,
+            html: false,
+            to,
+            cc: Vec::new(),
+            save_to_sent: true,
+        };
+        match &self.wanted {
+            Some(wanted) => {
+                if let Ok(mut outbox) = self.outbox.lock() {
+                    *outbox = None;
+                }
+                let _ = wanted.send(Request::Send(draft));
+                if let Some(compose) = &mut self.compose {
+                    compose.sending = true;
+                    compose.error = None;
+                }
+            }
+            // Demo mode has nowhere to send to.
+            None => self.compose = None,
+        }
+        cx.notify();
+    }
+
+    fn compose_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(compose) = &self.compose else {
+            return div().into_any_element();
+        };
+        let sending = compose.sending;
+        let field = |label: &'static str, input: AnyElement| {
+            h_flex()
+                .gap(px(12.))
+                .items_center()
+                .pb(px(4.))
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_color(theme::text_muted())
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(input))
+        };
+        let send = h_flex()
+            .id("compose-send")
+            .h(px(32.))
+            .px(px(14.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(theme::color(BLUE_FILL))
+            .text_color(white())
+            .when(sending, |button| button.opacity(0.6))
+            .when(!sending, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| this.send_compose(cx)))
+            })
+            .child(ic(IconName::Send, 16., white()))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if sending { "Sending…" } else { "Send" }),
+            );
+        let discard = h_flex()
+            .id("compose-discard")
+            .h(px(32.))
+            .px(px(12.))
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .when(!sending, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme::row_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.compose = None;
+                        cx.notify();
+                    }))
+            })
+            .child("Discard");
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p(px(24.))
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(compose.title),
+                    )
+                    .child(discard)
+                    .child(send),
+            )
+            .child(field(
+                "To",
+                Input::new(&compose.to)
+                    .appearance(false)
+                    .bordered(false)
+                    .into_any_element(),
+            ))
+            .child(field(
+                "Subject",
+                Input::new(&compose.subject)
+                    .appearance(false)
+                    .bordered(false)
+                    .into_any_element(),
+            ))
+            .child(
+                div()
+                    .id("compose-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        Textarea::new(&compose.body)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+            )
+            .children(compose.error.clone().map(|error| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::red())
+                    .child(error)
+            }))
+            .into_any_element()
     }
 
     fn select_folder(&mut self, id: String, cx: &mut Context<Self>) {
@@ -276,7 +546,8 @@ impl MailView {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // ponytail: Reply, Forward and Flag are drawn but inert; they come with the composer.
+        // ponytail: Flag is drawn but inert. Reply and Forward send a new message with "Re:"/"Fw:"
+        // in the subject; they set no thread headers (the server's /reply and /forward would).
         let command = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(id)
@@ -325,6 +596,9 @@ impl MailView {
                     .bg(theme::color(BLUE_FILL))
                     .hover(|button| button.opacity(0.9))
                     .text_color(white())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_compose(ComposeKind::Blank, window, cx)
+                    }))
                     .child(ic(IconName::Pencil, 16., white()))
                     .child(
                         div()
@@ -343,8 +617,16 @@ impl MailView {
                     cx.listener(|this, _, _, cx| this.move_selected(Target::Archive, cx)),
                 ),
             )
-            .child(command("cmd-reply", IconName::Reply, "Reply"))
-            .child(command("cmd-forward", IconName::Forward, "Forward"))
+            .child(command("cmd-reply", IconName::Reply, "Reply").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.open_compose(ComposeKind::Reply, window, cx)
+                }),
+            ))
+            .child(
+                command("cmd-forward", IconName::Forward, "Forward").on_click(cx.listener(
+                    |this, _, window, cx| this.open_compose(ComposeKind::Forward, window, cx),
+                )),
+            )
             .child(toggle)
             .child(command("cmd-flag", IconName::Flag, "Flag"))
     }
@@ -744,7 +1026,11 @@ impl Render for MailView {
             .child(div().w(px(1.)).h_full().bg(theme::border()))
             .child(self.list_pane(cx))
             .child(div().w(px(1.)).h_full().bg(theme::border()))
-            .child(self.reading_pane());
+            .child(if self.compose.is_some() {
+                self.compose_pane(cx).into_any_element()
+            } else {
+                self.reading_pane().into_any_element()
+            });
         v_flex()
             .size_full()
             .bg(theme::background())
@@ -868,7 +1154,15 @@ mod tests {
         let bodies = Arc::new(Mutex::new(HashMap::new()));
         crate::demo::fill(&store, &bodies);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            MailView::new(store, None, Arc::default(), bodies, window, cx)
+            MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                window,
+                cx,
+            )
         });
         let shown = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| view.messages.len())
@@ -894,7 +1188,15 @@ mod tests {
         let bodies = Arc::new(Mutex::new(HashMap::new()));
         crate::demo::fill(&store, &bodies);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            MailView::new(store, None, Arc::default(), bodies, window, cx)
+            MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                window,
+                cx,
+            )
         });
         let shown = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| view.messages.len())
@@ -913,5 +1215,103 @@ mod tests {
         // Opening a message read it, so only the 7 other unread ones are left.
         let unread = view.read_with(cx, |view, _| view.folders[0].unread);
         assert_eq!(unread, 7);
+    }
+
+    #[gpui_kit::test]
+    fn reply_is_prefilled_and_send_hands_a_draft_to_the_sync_thread(cx: &mut TestAppContext) {
+        use super::ComposeKind;
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        let open = |cx: &mut gpui_kit::VisualTestContext, kind| {
+            cx.update(|window, app| {
+                view.update(app, |view, cx| view.open_compose(kind, window, cx))
+            });
+        };
+        let value = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let compose = view.compose.as_ref().expect("composer open");
+                (
+                    compose.to.read(cx).value().to_string(),
+                    compose.subject.read(cx).value().to_string(),
+                    compose.body.read(cx).value().to_string(),
+                )
+            })
+        };
+
+        // A reply needs a message.
+        open(cx, ComposeKind::Reply);
+        assert!(view.read_with(cx, |view, _| view.compose.is_none()));
+
+        view.update(cx, |view, cx| view.select_message("demo-1".into(), cx));
+        // Selecting asked for the body and read the message; drain those requests.
+        while requests.try_recv().is_ok() {}
+        open(cx, ComposeKind::Reply);
+        let (to, subject, body) = value(cx);
+        assert_eq!(to, "bob@example.test");
+        assert_eq!(subject, "Re: Invoice 2026-114 #2");
+        assert!(body.contains("Bob Sample wrote:\n> Hi,"), "{body}");
+
+        // No recipient typed over: the reply's own is used; send it.
+        view.update(cx, |view, cx| view.send_compose(cx));
+        match requests.try_recv() {
+            Ok(Request::Send(draft)) => {
+                assert_eq!(draft.to, ["bob@example.test"]);
+                assert_eq!(draft.subject, "Re: Invoice 2026-114 #2");
+                assert!(!draft.html && draft.save_to_sent);
+            }
+            _ => panic!("expected a Send request"),
+        }
+        assert!(view.read_with(cx, |view, _| {
+            view.compose.as_ref().is_some_and(|compose| compose.sending)
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn send_without_a_valid_recipient_stays_open_with_an_error(cx: &mut TestAppContext) {
+        use super::ComposeKind;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_compose(ComposeKind::Blank, window, cx)
+            })
+        });
+        view.update(cx, |view, cx| view.send_compose(cx));
+        let error = view.read_with(cx, |view, _| {
+            view.compose
+                .as_ref()
+                .and_then(|compose| compose.error.clone())
+        });
+        assert_eq!(error.as_deref(), Some("Add at least one recipient"));
     }
 }

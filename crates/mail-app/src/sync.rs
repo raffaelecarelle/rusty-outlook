@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use graph::OutlookMail;
+use graph::{NewMail, OutlookMail};
 use session::{Session, SessionConfig};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -16,6 +16,8 @@ use crate::body;
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
 /// Plain-text bodies by message id, or why one could not be loaded.
+/// Result of the last send: `None` while it runs or before any.
+pub type Outbox = Arc<Mutex<Option<Result<(), String>>>>;
 pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
 
 /// Where Delete and Archive send a message.
@@ -42,6 +44,8 @@ pub enum Request {
     Body(String),
     /// Write the read flag to the server. The cache is already updated; a failure undoes it.
     Read(String, bool),
+    /// Send a new message; the answer lands in the `Outbox`.
+    Send(NewMail),
     /// Move the message; the cache drops it once the server has.
     Move(String, Target),
 }
@@ -60,6 +64,7 @@ pub fn spawn(
     store: Arc<Store>,
     status: Status,
     bodies: Bodies,
+    outbox: Outbox,
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
@@ -80,7 +85,9 @@ pub fn spawn(
             // Same task, so a long folder sync never holds up a body.
             tokio::join!(
                 sync_loop(&mail, &store, &status, folder_rx),
-                serve(&mail, &store, &status, &bodies, requests, folder_tx),
+                serve(
+                    &mail, &store, &status, &bodies, &outbox, requests, folder_tx
+                ),
             );
         });
     });
@@ -133,13 +140,14 @@ async fn serve(
     store: &Store,
     status: &Status,
     bodies: &Bodies,
+    outbox: &Outbox,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
 ) {
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
         let (mut wanted_folder, mut wanted_body) = (None, None);
-        let (mut reads, mut moves) = (Vec::new(), Vec::new());
+        let (mut reads, mut moves, mut sends) = (Vec::new(), Vec::new(), Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
@@ -147,12 +155,19 @@ async fn serve(
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Read(id, read) => reads.push((id, read)),
                 Request::Move(id, target) => moves.push((id, target)),
+                Request::Send(draft) => sends.push(draft),
             }
         }
         for (id, read) in reads {
             if let Err(error) = mail.mark_read(&id, read).await {
                 let _ = store.set_mail_read(&id, !read);
                 say(status, format!("Could not change the read flag: {error}"));
+            }
+        }
+        for draft in sends {
+            let result = mail.send(&draft).await.map_err(|error| error.to_string());
+            if let Ok(mut outbox) = outbox.lock() {
+                *outbox = Some(result);
             }
         }
         for (id, target) in moves {
