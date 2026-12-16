@@ -23,6 +23,8 @@ pub enum Request {
     Folder(String),
     /// Fetch this message's body.
     Body(String),
+    /// Write the read flag to the server. The cache is already updated; a failure undoes it.
+    Read(String, bool),
 }
 
 const POLL: Duration = Duration::from_secs(60);
@@ -59,7 +61,7 @@ pub fn spawn(
             // Same task, so a long folder sync never holds up a body.
             tokio::join!(
                 sync_loop(&mail, &store, &status, folder_rx),
-                serve(&mail, &bodies, requests, folder_tx),
+                serve(&mail, &store, &status, &bodies, requests, folder_tx),
             );
         });
     });
@@ -109,18 +111,27 @@ async fn sync_loop(
 
 async fn serve(
     mail: &OutlookMail,
+    store: &Store,
+    status: &Status,
     bodies: &Bodies,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
 ) {
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
-        let (mut wanted_folder, mut wanted_body) = (None, None);
+        let (mut wanted_folder, mut wanted_body, mut reads) = (None, None, Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
+                Request::Read(id, read) => reads.push((id, read)),
+            }
+        }
+        for (id, read) in reads {
+            if let Err(error) = mail.mark_read(&id, read).await {
+                let _ = store.set_mail_read(&id, !read);
+                say(status, format!("Could not change the read flag: {error}"));
             }
         }
         if let Some(id) = wanted_folder {

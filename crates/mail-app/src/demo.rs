@@ -27,7 +27,8 @@ pub fn fill(store: &Store, bodies: &Bodies) {
             id: name.to_lowercase().replace(' ', "-"),
             name: (*name).to_owned(),
             parent_id: None,
-            unread: 0,
+            // Messages 0, 3, 6, … below are unread.
+            unread: if *name == "Inbox" { 8 } else { 0 },
             total: 0,
         })
         .collect();

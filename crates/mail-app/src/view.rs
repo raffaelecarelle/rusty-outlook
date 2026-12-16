@@ -118,6 +118,17 @@ impl MailView {
         cx.notify();
     }
 
+    /// Updates the cache now and tells the server; a failure undoes the cache.
+    fn set_read(&mut self, id: String, read: bool, cx: &mut Context<Self>) {
+        if self.store.set_mail_read(&id, read).unwrap_or(false) {
+            if let Some(wanted) = &self.wanted {
+                let _ = wanted.send(Request::Read(id, read));
+            }
+            self.load();
+            cx.notify();
+        }
+    }
+
     fn select_message(&mut self, id: String, cx: &mut Context<Self>) {
         if let Some(wanted) = &self.wanted {
             let known = self
@@ -128,6 +139,8 @@ impl MailView {
                 let _ = wanted.send(Request::Body(id.clone()));
             }
         }
+        // As Outlook does: opening a message reads it.
+        self.set_read(id.clone(), true, cx);
         self.selected = Some(id);
         cx.notify();
     }
@@ -213,7 +226,7 @@ impl MailView {
             .child(item(IconName::Users, "People", false))
     }
 
-    fn command_bar(&self) -> impl IntoElement {
+    fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // ponytail: the actions are drawn but inert; reply/forward/delete/mark-read come with
         // the composer and write-back slice.
         let command = |id: &'static str, icon: IconName, label: &'static str| {
@@ -229,6 +242,22 @@ impl MailView {
                 .child(ic(icon, 16., theme::text_soft()))
                 .child(div().text_size(px(13.)).child(label))
         };
+        let selected = self
+            .messages
+            .iter()
+            .find(|message| Some(&message.id) == self.selected.as_ref())
+            .map(|message| (message.id.clone(), message.is_read));
+        let (read_icon, read_label) = match selected {
+            Some((_, true)) => (IconName::Mail, "Mark as unread"),
+            _ => (IconName::MailOpen, "Mark as read"),
+        };
+        let toggle = command("cmd-read", read_icon, read_label).on_click(cx.listener(
+            move |this, _, _, cx| {
+                if let Some((id, read)) = &selected {
+                    this.set_read(id.clone(), !read, cx);
+                }
+            },
+        ));
         h_flex()
             .flex_none()
             .h(px(44.))
@@ -260,7 +289,7 @@ impl MailView {
             .child(command("cmd-archive", IconName::Folder, "Archive"))
             .child(command("cmd-reply", IconName::Reply, "Reply"))
             .child(command("cmd-forward", IconName::Forward, "Forward"))
-            .child(command("cmd-read", IconName::MailOpen, "Read / Unread"))
+            .child(toggle)
             .child(command("cmd-flag", IconName::Flag, "Flag"))
     }
 
@@ -668,7 +697,7 @@ impl Render for MailView {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(self.command_bar())
+                        .child(self.command_bar(cx))
                         .child(panes),
                 ),
             )

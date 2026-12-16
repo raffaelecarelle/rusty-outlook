@@ -169,6 +169,26 @@ impl Store {
         Ok(transaction.commit()?)
     }
 
+    /// Sets the read flag of a cached message and moves its folder's unread count with it.
+    /// False when the message is unknown or already in that state.
+    pub fn set_mail_read(&self, id: &str, read: bool) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE mail_messages SET is_read = ?2 WHERE id = ?1 AND is_read <> ?2",
+            params![id, read],
+        )? > 0;
+        if changed {
+            transaction.execute(
+                "UPDATE mail_folders SET unread = MAX(0, unread + ?2)
+                 WHERE id = (SELECT folder_id FROM mail_messages WHERE id = ?1)",
+                params![id, if read { -1 } else { 1 }],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     /// Newest first.
     pub fn mail_messages(&self, folder_id: &str, limit: usize) -> Result<Vec<MailMessageRecord>> {
         let connection = self.read()?;
@@ -273,5 +293,25 @@ mod tests {
 
         store.reset_mail_folder("a").unwrap();
         assert!(store.mail_messages("a", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_flag_moves_the_folder_unread_count() {
+        let store = Store::open_in_memory().unwrap();
+        let mut inbox = folder("a");
+        inbox.unread = 1;
+        store.replace_mail_folders(&[inbox]).unwrap();
+        store
+            .apply_mail_changes(&[message("m", "a", 1)], &[])
+            .unwrap();
+        let unread = |store: &Store| store.mail_folders().unwrap()[0].unread;
+
+        assert!(store.set_mail_read("m", true).unwrap());
+        assert_eq!(unread(&store), 0);
+        assert!(!store.set_mail_read("m", true).unwrap());
+        assert_eq!(unread(&store), 0);
+        assert!(store.set_mail_read("m", false).unwrap());
+        assert_eq!(unread(&store), 1);
+        assert!(!store.set_mail_read("missing", true).unwrap());
     }
 }
