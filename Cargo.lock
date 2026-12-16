@@ -4933,6 +4933,7 @@ version = "0.10.1"
 dependencies = [
  "app-base",
  "chrono",
+ "directories",
  "gpui-kit",
  "graph",
  "mail-sync",

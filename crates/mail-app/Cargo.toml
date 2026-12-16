@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 app-base.workspace = true
 chrono.workspace = true
+directories.workspace = true
 gpui-kit.workspace = true
 graph.workspace = true
 mail-sync = { path = "../mail-sync" }

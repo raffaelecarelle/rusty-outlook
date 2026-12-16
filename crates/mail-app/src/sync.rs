@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use graph::{NewMail, OutlookMail};
-use session::{Session, SessionConfig};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -58,9 +57,11 @@ fn say(status: &Status, text: impl Into<String>) {
     }
 }
 
-/// Starts the sync thread. The open folder is read again every minute.
+/// Starts the sync thread on the runtime that connected `mail`, which must stay alive for the
+/// session to work. The open folder is read again every minute.
 pub fn spawn(
-    endpoint: String,
+    runtime: tokio::runtime::Runtime,
+    mail: OutlookMail,
     store: Arc<Store>,
     status: Status,
     bodies: Bodies,
@@ -68,19 +69,7 @@ pub fn spawn(
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("sync runtime");
         runtime.block_on(async move {
-            say(&status, "Connecting…");
-            let session = match Session::connect_with(&endpoint, SessionConfig::for_outlook()).await
-            {
-                Ok(session) => session,
-                Err(error) => return say(&status, format!("Cannot connect: {error}")),
-            };
-            let mail = OutlookMail::new(session);
             let (folder_tx, folder_rx) = watch::channel(None::<String>);
             // Same task, so a long folder sync never holds up a body.
             tokio::join!(

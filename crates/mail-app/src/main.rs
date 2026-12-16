@@ -7,12 +7,14 @@ mod sync;
 mod view;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use app_base::theme;
 use gpui_kit::*;
+use graph::OutlookMail;
+use session::{Session, SessionConfig};
 use store::Store;
 
 use view::MailView;
@@ -50,32 +52,103 @@ fn option(name: &str) -> Option<String> {
     None
 }
 
+fn flag(name: &str) -> bool {
+    std::env::args().skip(1).any(|argument| argument == name)
+}
+
+/// File name of an account's cache. The address comes from the server, so anything outside
+/// letters, digits and `@ . - _` becomes `_`, and no name starts with a dot.
+fn cache_file_name(address: &str) -> Option<String> {
+    let name: String = address
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '@' | '.' | '-' | '_' => c,
+            _ => '_',
+        })
+        .take(100)
+        .collect();
+    let name = name.trim_start_matches('.');
+    (!name.is_empty()).then(|| format!("{name}.mail.db"))
+}
+
+/// Where the mailbox of `address` is kept between runs.
+fn default_cache_path(address: &str) -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("", "", APP_ID)?;
+    Some(dirs.data_dir().join(cache_file_name(address)?))
+}
+
+/// Signs in through the browser on `endpoint` and reads the mailbox address. The runtime must
+/// outlive the session, so it is returned with it.
+fn connect(endpoint: &str) -> Result<(tokio::runtime::Runtime, OutlookMail, String), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (mail, address) = runtime.block_on(async {
+        let session = Session::connect_with(endpoint, SessionConfig::for_outlook())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mail = OutlookMail::new(session);
+        let address = mail.my_address().await.map_err(|error| error.to_string())?;
+        Ok::<_, String>((mail, address))
+    })?;
+    Ok((runtime, mail, address))
+}
+
+/// The cache of the mailbox: its file, or memory for `--no-cache`, for `--demo` data and when
+/// the file cannot be opened.
+fn open_store(address: &str) -> Store {
+    if !flag("--no-cache") {
+        let path = option("--cache")
+            .map(PathBuf::from)
+            .or_else(|| default_cache_path(address));
+        if let Some(path) = path {
+            match Store::open(&path) {
+                Ok(store) => return store,
+                Err(error) => eprintln!("cache {} unusable, using memory: {error}", path.display()),
+            }
+        }
+    }
+    Store::open_in_memory().expect("in-memory cache")
+}
+
 /// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
-/// port; without it the window shows demo data. `--cache FILE` keeps the mailbox in that file,
-/// so a later start resumes the sync instead of downloading again; without it the cache lives
-/// in memory. One file per account.
+/// port; without it the window shows demo data. The mailbox is kept in a file of the user's
+/// data folder, one per account, so a later start resumes the sync; `--cache FILE` picks the
+/// file and `--no-cache` keeps it in memory.
 fn main() {
-    let endpoint = option("--endpoint");
-    let store = match (&endpoint, option("--cache")) {
-        (Some(_), Some(path)) => Store::open(Path::new(&path)).expect("cache file"),
-        _ => Store::open_in_memory().expect("in-memory cache"),
-    };
-    let store = Arc::new(store);
     let status = Arc::new(Mutex::new(String::new()));
     let bodies = Arc::new(Mutex::new(HashMap::new()));
     let outbox = Arc::new(Mutex::new(None));
-    let wanted = match endpoint {
-        Some(endpoint) => Some(sync::spawn(
-            endpoint,
-            store.clone(),
-            status.clone(),
-            bodies.clone(),
-            outbox.clone(),
-        )),
+    let (store, wanted) = match option("--endpoint") {
         None => {
+            let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
             demo::fill(&store, &bodies);
-            None
+            (store, None)
         }
+        Some(endpoint) => match connect(&endpoint) {
+            Ok((runtime, mail, address)) => {
+                let store = Arc::new(open_store(&address));
+                let wanted = sync::spawn(
+                    runtime,
+                    mail,
+                    store.clone(),
+                    status.clone(),
+                    bodies.clone(),
+                    outbox.clone(),
+                );
+                (store, Some(wanted))
+            }
+            Err(error) => {
+                *status.lock().unwrap() = format!("Cannot connect: {error}");
+                (
+                    Arc::new(Store::open_in_memory().expect("in-memory cache")),
+                    None,
+                )
+            }
+        },
     };
     Application::with_platform(gpui_kit::platform::current_platform(false))
         .with_assets(app_base::assets::AppAssets)
@@ -113,4 +186,22 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_file_name;
+
+    #[test]
+    fn the_cache_file_name_is_safe_for_any_address() {
+        assert_eq!(
+            cache_file_name("Ann@Example.org").as_deref(),
+            Some("ann@example.org.mail.db")
+        );
+        assert_eq!(cache_file_name("../x/y").as_deref(), Some("_x_y.mail.db"));
+        assert_eq!(cache_file_name("a b\\c").as_deref(), Some("a_b_c.mail.db"));
+        assert_eq!(cache_file_name(".."), None);
+        assert_eq!(cache_file_name(""), None);
+        assert!(cache_file_name(&"a".repeat(500)).unwrap().len() < 120);
+    }
 }
