@@ -1,0 +1,65 @@
+# Rusty Outlook: analisi di rusty-teams e piano di port
+
+Base: `danieldaeschle/rusty-teams` v0.10.1, commit `066eb32`, licenza MIT (il fork deve mantenere il file LICENSE e l'avviso di copyright).
+
+## 1. Cos'è rusty-teams
+
+Client Teams nativo in Rust (UI GPUI), Windows/Linux/macOS. Non usa una app registration: fa il login in una pagina web nascosta di Teams e prende i token MSAL da quella pagina.
+
+- Workspace con 16 crate in `crates/`, circa 420k righe (più `vendor/`, fork patchati di gpui, libwebrtc, nokhwa).
+- Windows: WebView2 incorporato (`crates/webview`). Linux/macOS: Chrome/Firefox headless con profilo proprio, pilotato via CDP o WebDriver BiDi (`crates/browser`).
+- `crates/session`: trait `Transport`, `Session`, e `assets/fetch.js`, che gira dentro la pagina, pesca il token giusto dalla cache MSAL (localStorage) o lo rinnova con il refresh token. Rust poi spedisce le richieste HTTP da sé (`native_http`) con quel bearer. I token restano solo in memoria.
+- `crates/graph`: client Microsoft Graph tipizzato (batch, paging).
+- `crates/chatsvc`: servizi interni Teams (Trouter realtime, pin, cartelle, calendario MT).
+- `crates/store`: cache SQLite + FTS5. `crates/core`: sync engine. `crates/app-state`: stato che la UI legge/scrive. `crates/app`: finestre GPUI.
+- Estranei a un client mail: `calling` (54k righe, libwebrtc), `chatsvc`, `app-call-model`, `mcp`/`agents` (utili ma opzionali).
+
+## 2. Fatto chiave per il fork
+
+`session` è già generico: `SessionConfig.apps: &'static [App]` decide a quale web app Microsoft si aggancia. `App::Outlook` **esisteva già** ed è stato rimosso nel commit `380b9297` (13 nov 2026), con questi valori:
+
+| Campo | Valore |
+|---|---|
+| origins | `https://outlook.office.com`, `https://outlook.cloud.microsoft` |
+| start_url | `https://outlook.cloud.microsoft/mail/` |
+| park_url | `https://outlook.cloud.microsoft/owa/favicon.ico` |
+
+Rimosso da `crates/session`, `crates/browser` (`targets.rs`, `launch`) e `crates/webview`. Il `git show 380b9297` è il punto di partenza: si re-introduce invece di riscrivere. `browser/targets.rs` oggi chiude le schede Outlook (`RETIRED_HOSTS`): va invertito.
+
+`docs/research/internal-endpoints.md` conferma che il lavoro con token da pagina Outlook era già in uso come seconda sorgente token.
+
+## 3. Cosa riusare, cosa cambiare, cosa togliere
+
+| Crate | Azione |
+|---|---|
+| `session`, `browser`, `webview` | Riusare. Reintrodurre `App::Outlook`, `SessionConfig::for_outlook()`, host Outlook in `targets.rs`. |
+| `graph` | Riusare `client.rs`, `page.rs`, `error.rs`, `urls.rs`. Aggiungere modulo `mail.rs` (messages, mailFolders, delta, attachments, sendMail, categories) e URL relativi. `mailbox.rs` (working hours) resta. |
+| `store` | Riusare infrastruttura e FTS5. Nuove migration: `mail_folders`, `messages_mail`, `attachments`, `outbox_mail`, `sync_state` per delta token. |
+| `core` | Scrivere un `MailSyncEngine` (delta per cartella) al posto di `SyncEngine` chat. Tenere `draft`, `markdown` dove utili. |
+| `app-base`, `app-ui-kit` | Riusare tema, i18n, updater, widget. |
+| `app-state`, `app` | Riscrivere: sidebar cartelle, lista messaggi, lettura (HTML sanitizzato), composer, ricerca, impostazioni. Il calendario Outlook c'è già (`chatsvc/calendar`, `outlook_calendar_sync.rs`, `share_outlook.rs`): spostarlo come seconda scheda. |
+| `calling`, `chatsvc` (chat), `app-call-model`, `vendor/webrtc-sys`, `libwebrtc`, `nokhwa*` | Rimuovere. Sono la parte più pesante da compilare (libwebrtc, clang 21). |
+| `mcp`, `agents` | Opzionali, tenerli: "agente propone risposta, l'utente invia" si applica bene alla mail. |
+
+Rimuovere calling riduce molto tempo e dipendenze di build (niente libwebrtc, PipeWire, VA-API).
+
+## 4. Vincoli tecnici da verificare (non verificati qui)
+
+1. **Scope dei token.** La pagina OWA ha una sua cache MSAL. Va ispezionata (con un account di test) per sapere quali audience/scope contiene: Graph `Mail.ReadWrite`/`Mail.Send` oppure solo `https://outlook.office.com/.default` (REST `outlook.office.com/api/v2.0`). `fetch.js` accetta `resource` + `scope` e gestisce `.default`, ma l'esito dipende dal tenant. È il rischio numero uno: se il client OWA non ha `Mail.*` su Graph, si usa l'API REST di Outlook, con modelli JSON simili ma non identici.
+2. **Realtime.** Teams ha il socket Trouter. Per la mail non c'è equivalente semplice: partire con delta query a intervalli (60 s), eventualmente notifiche push OWA in seguito.
+3. **HTML della mail.** Serve sanitizzazione (niente script, immagini remote bloccate di default, link tracciati). Teams non ha questo problema in questa forma: è codice nuovo e sensibile alla sicurezza.
+4. **Termini d'uso.** È un client non ufficiale che usa i token della web app, come rusty-teams. Per un uso a lungo termine meglio una app registration propria (Graph ufficiale, `Mail.ReadWrite` delegato) come fallback; `GUARDRAILS.md` stesso la cita come strada futura.
+5. **Policy del repo upstream.** `AGENTS.md` e `CONTRIBUTING.md` regolano i PR verso upstream (gate CI, issue accettata). Non valgono per un fork separato, ma contengono convenzioni utili (formato commit, `cargo fmt` per singolo file, mai `--all`).
+
+## 5. Ambiente di build
+
+Servono Rust (edition 2024), clang 21+, mold e le librerie elencate in README. Su questa macchina `cargo`, `rustc`, `clang`, `mold` non sono installati. Senza toolchain nessuna modifica è stata compilata.
+
+## 6. Piano a fette
+
+1. Fork + rimozione `calling`/webrtc dal workspace, la build deve restare verde.
+2. Reintrodurre `App::Outlook` e login: `cargo run -p cli` (`teams-probe`) legge `/me` con un token Outlook.
+3. `graph::mail` + test su JSON catturati (fixture sintetiche, mai dati reali).
+4. Migration `store` e `MailSyncEngine` con delta.
+5. UI minima: cartelle, lista, lettura plain-text. Poi HTML sanitizzato, composer, ricerca, calendario.
+6. Demo mode (`--demo`) con dati finti, come upstream.
