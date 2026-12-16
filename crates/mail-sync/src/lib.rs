@@ -68,9 +68,10 @@ pub async fn sync_folders(source: &impl MailSource, store: &Store) -> Result<usi
 
 /// One delta round of `folder_id`, which must be in the store (see [`sync_folders`]).
 ///
-/// ponytail: the first round of a folder walks the whole folder (a 20k inbox is about 400
-/// pages). Narrow it with a `$filter` on ReceivedDateTime once the REST API is checked to allow
-/// that together with `Prefer: odata.track-changes`.
+/// The first round of a folder walks the whole folder, newest first (a 20k inbox is about 200
+/// pages), but it resumes where it stopped (see [`run`]).
+// ponytail: narrow it with a `$filter` on ReceivedDateTime once the REST API is checked to allow
+// that together with `Prefer: odata.track-changes`.
 pub async fn sync_folder(
     source: &impl MailSource,
     store: &Store,
@@ -109,16 +110,20 @@ async fn run(
         report.upserted += upserts.len();
         report.removed += removed.len();
         let had_items = !upserts.is_empty() || !removed.is_empty();
+        // Every link is a continuation token, so it is saved as soon as its page is stored: a
+        // round cut short (a click on another folder, a network error, a restart) resumes at the
+        // next page instead of walking a 20k folder again. Nothing awaits between the page's
+        // write and this save, so a dropped future leaves them in step.
         if let Some(next) = page.next_link.take() {
+            store.set_mail_delta_link(folder_id, Some(&next))?;
             page = source.delta_at(&next).await?;
         } else if let Some(link) = page.delta_link.take() {
+            store.set_mail_delta_link(folder_id, Some(&link))?;
             if had_items {
                 // The REST API hands out a delta link with items too (checked live); only an
                 // empty page is the end of the round.
                 page = source.delta_at(&link).await?;
             } else {
-                // Saved only at the end, so a half-read round repeats from the old link.
-                store.set_mail_delta_link(folder_id, Some(&link))?;
                 return Ok(report);
             }
         } else {
@@ -340,7 +345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_half_read_round_keeps_the_old_link() {
+    async fn a_half_read_round_resumes_where_it_stopped() {
         let fake = Fake::default();
         let store = store_with_inbox(&fake).await;
         store.set_mail_delta_link("inbox", Some("d1")).unwrap();
@@ -350,10 +355,27 @@ mod tests {
         );
         fake.on("p2", Err(api_error(503)));
         assert!(sync_folder(&fake, &store, "inbox").await.is_err());
+        // The page that arrived is stored and the link points at the one that failed.
+        assert_eq!(store.mail_message_count("inbox").unwrap(), 1);
         assert_eq!(
             store.mail_delta_link("inbox").unwrap().as_deref(),
-            Some("d1")
+            Some("p2")
         );
+
+        // Later: the rest, without asking for d1 again.
+        fake.on(
+            "p2",
+            Ok(page(vec![message("b", true, T2)], None, Some("d2"))),
+        );
+        fake.on("d2", Ok(page(vec![], None, Some("d3"))));
+        let report = sync_folder(&fake, &store, "inbox").await.unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(store.mail_message_count("inbox").unwrap(), 2);
+        assert_eq!(
+            store.mail_delta_link("inbox").unwrap().as_deref(),
+            Some("d3")
+        );
+        assert_eq!(*fake.asked.lock().unwrap(), ["d1", "p2", "p2", "d2"]);
     }
 
     #[tokio::test]

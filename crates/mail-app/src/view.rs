@@ -19,6 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::compose;
 use crate::sync::{Bodies, Outbox, Request, Status, Target};
 
+/// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
 const TITLE_BAR_HEIGHT: f32 = 48.;
 const SEARCH_WIDTH: f32 = 470.;
@@ -72,6 +73,8 @@ pub struct MailView {
     _search: Subscription,
     outbox: Outbox,
     compose: Option<Compose>,
+    /// How many messages of the open folder the list reads.
+    limit: usize,
 }
 
 impl MailView {
@@ -102,6 +105,7 @@ impl MailView {
             _search: subscription,
             outbox,
             compose: None,
+            limit: LIST_LIMIT,
         };
         view.load();
         view
@@ -116,6 +120,7 @@ impl MailView {
     ) {
         if let InputEvent::Change = event {
             self.query = input.read(cx).value().to_string();
+            self.limit = LIST_LIMIT;
             self.load();
             cx.notify();
         }
@@ -135,7 +140,7 @@ impl MailView {
         self.messages = self
             .folder
             .as_deref()
-            .and_then(|id| self.store.search_mail(id, &self.query, LIST_LIMIT).ok())
+            .and_then(|id| self.store.search_mail(id, &self.query, self.limit).ok())
             .unwrap_or_default();
         if !self
             .messages
@@ -410,6 +415,7 @@ impl MailView {
         }
         self.folder = Some(id);
         self.selected = None;
+        self.limit = LIST_LIMIT;
         self.load();
         cx.notify();
     }
@@ -837,6 +843,28 @@ impl MailView {
             )
     }
 
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.limit += LIST_LIMIT;
+        self.load();
+        cx.notify();
+    }
+
+    /// Beside the folder name: the search count, or the sync state with how many messages the
+    /// folder holds so far.
+    fn list_status(&self) -> String {
+        if !self.query.trim().is_empty() {
+            return format!("{} found", self.messages.len());
+        }
+        let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        match &self.folder {
+            Some(folder) if status.starts_with("Syncing") => {
+                let held = self.store.mail_message_count(folder).unwrap_or(0);
+                format!("{status} {held} messages")
+            }
+            _ => status,
+        }
+    }
+
     fn list_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self
             .folders
@@ -869,6 +897,27 @@ impl MailView {
             }
             rows.push(self.message_row(message, cx).into_any_element());
         }
+        if self.messages.len() >= self.limit {
+            rows.push(
+                div()
+                    .id("show-more")
+                    .flex_none()
+                    .mx(px(6.))
+                    .my(px(8.))
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(blue())
+                    .hover(|row| row.bg(theme::row_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_more(cx)))
+                    .child("Show more messages")
+                    .into_any_element(),
+            );
+        }
         v_flex()
             .w(px(LIST_WIDTH))
             .flex_none()
@@ -892,11 +941,7 @@ impl MailView {
                             .flex_1()
                             .text_size(px(12.))
                             .text_color(theme::text_muted())
-                            .child(if self.query.trim().is_empty() {
-                                self.status.lock().map(|s| s.clone()).unwrap_or_default()
-                            } else {
-                                format!("{} found", self.messages.len())
-                            }),
+                            .child(self.list_status()),
                     )
                     .child(self.pill("pill-all", "All", false, cx))
                     .child(self.pill("pill-unread", "Unread", true, cx)),
@@ -1313,5 +1358,33 @@ mod tests {
                 .and_then(|compose| compose.error.clone())
         });
         assert_eq!(error.as_deref(), Some("Add at least one recipient"));
+    }
+
+    #[gpui_kit::test]
+    fn the_list_reads_a_page_and_show_more_reads_the_next(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                window,
+                cx,
+            );
+            view.limit = 10;
+            view.load();
+            view
+        });
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.messages.len())
+        };
+        assert_eq!(shown(cx), 10);
+        view.update(cx, |view, cx| view.show_more(cx));
+        assert_eq!(shown(cx), 24);
     }
 }

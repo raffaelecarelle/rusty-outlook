@@ -7,6 +7,7 @@ mod sync;
 mod view;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,24 +39,32 @@ fn window_options(cx: &App) -> WindowOptions {
     options
 }
 
-/// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
-/// port; without it the window shows demo data.
-fn endpoint() -> Option<String> {
+/// The value after `--name` on the command line.
+fn option(name: &str) -> Option<String> {
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
-        if argument == "--endpoint" {
+        if argument == name {
             return arguments.next();
         }
     }
     None
 }
 
+/// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
+/// port; without it the window shows demo data. `--cache FILE` keeps the mailbox in that file,
+/// so a later start resumes the sync instead of downloading again; without it the cache lives
+/// in memory. One file per account.
 fn main() {
-    let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
+    let endpoint = option("--endpoint");
+    let store = match (&endpoint, option("--cache")) {
+        (Some(_), Some(path)) => Store::open(Path::new(&path)).expect("cache file"),
+        _ => Store::open_in_memory().expect("in-memory cache"),
+    };
+    let store = Arc::new(store);
     let status = Arc::new(Mutex::new(String::new()));
     let bodies = Arc::new(Mutex::new(HashMap::new()));
     let outbox = Arc::new(Mutex::new(None));
-    let wanted = match endpoint() {
+    let wanted = match endpoint {
         Some(endpoint) => Some(sync::spawn(
             endpoint,
             store.clone(),
