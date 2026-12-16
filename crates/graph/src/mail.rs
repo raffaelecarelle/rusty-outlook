@@ -235,6 +235,16 @@ pub(crate) fn messages_url(folder: &str, top: usize) -> String {
     )
 }
 
+/// All folders at once. `$search` takes a quoted phrase and cannot be combined with `$orderby`.
+pub(crate) fn search_url(query: &str) -> String {
+    let words = query.replace('"', " ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "{API}/me/messages?$search=%22{}%22&$select={LIST_FIELDS}&$top={MAIL_PAGE_SIZE}",
+        encode(&words)
+    )
+}
+
 pub(crate) fn delta_url(folder: &str) -> String {
     format!(
         "{API}/me/mailfolders/{}/messages?$select={LIST_FIELDS}",
@@ -415,6 +425,12 @@ impl OutlookMail {
     /// Newest first. `folder` is an id or a well-known name (`inbox`, `sentitems`, ...).
     pub async fn messages(&self, folder: &str, top: usize) -> Result<MailPage<MailMessage>> {
         self.get_page(&messages_url(folder, top), None).await
+    }
+
+    /// Messages of every folder that match `query` on the server (subject, body, people…).
+    // ponytail: the first page only (50 hits); the rest would follow `next_link`.
+    pub async fn search(&self, query: &str) -> Result<Vec<MailMessage>> {
+        Ok(self.get_page(&search_url(query), None).await?.items)
     }
 
     pub async fn messages_at(&self, next_link: &str) -> Result<MailPage<MailMessage>> {
@@ -763,5 +779,15 @@ mod tests {
         );
         // Files are posted to the draft one by one, not patched in.
         assert!(patch.get("Attachments").is_none());
+    }
+
+    #[test]
+    fn a_search_is_one_quoted_phrase_in_every_folder() {
+        let url = search_url("  hello \"big\"   world ");
+        assert!(url.starts_with(&format!(
+            "{API}/me/messages?$search=%22hello%20big%20world%22&"
+        )));
+        assert!(url.ends_with("&$top=50"));
+        assert!(!url.contains("mailfolders"));
     }
 }

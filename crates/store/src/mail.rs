@@ -291,6 +291,41 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The cached messages among `ids`, newest first.
+    pub fn mail_messages_by_ids(&self, ids: &[String]) -> Result<Vec<MailMessageRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT id, folder_id, subject, preview, from_name, from_address, to_addresses,
+                    received_at, is_read, has_attachments, importance, conversation_id,
+                    is_flagged
+             FROM mail_messages WHERE id IN ({marks}) ORDER BY received_at DESC, id"
+        );
+        let connection = self.read()?;
+        let mut statement = connection.prepare(&sql)?;
+        Ok(statement
+            .query_map(params_from_iter(ids), |row| {
+                Ok(MailMessageRecord {
+                    id: row.get(0)?,
+                    folder_id: row.get(1)?,
+                    subject: row.get(2)?,
+                    preview: row.get(3)?,
+                    from_name: row.get(4)?,
+                    from_address: row.get(5)?,
+                    to_addresses: row.get(6)?,
+                    received_at: row.get(7)?,
+                    is_read: row.get(8)?,
+                    has_attachments: row.get(9)?,
+                    importance: row.get(10)?,
+                    conversation_id: row.get(11)?,
+                    is_flagged: row.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mail_message_count(&self, folder_id: &str) -> Result<u32> {
         let connection = self.read()?;
         Ok(connection.query_row(
@@ -460,5 +495,40 @@ mod tests {
         // A later delta page with the flag set again overwrites the cache.
         store.apply_mail_changes(&[message], &[]).unwrap();
         assert!(store.mail_messages("inbox", 10).unwrap()[0].is_flagged);
+    }
+
+    #[test]
+    fn messages_are_found_by_id_across_folders_newest_first() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .replace_mail_folders(&[folder("inbox"), folder("archive")])
+            .unwrap();
+        let message = |id: &str, folder: &str, at: i64| MailMessageRecord {
+            id: id.into(),
+            folder_id: folder.into(),
+            received_at: at,
+            ..Default::default()
+        };
+        store
+            .apply_mail_changes(
+                &[
+                    message("a", "inbox", 1),
+                    message("b", "archive", 3),
+                    message("c", "inbox", 2),
+                ],
+                &[],
+            )
+            .unwrap();
+        let ids = |wanted: &[&str]| -> Vec<String> {
+            let wanted: Vec<String> = wanted.iter().map(|s| s.to_string()).collect();
+            store
+                .mail_messages_by_ids(&wanted)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(ids(&["a", "b", "missing"]), ["b", "a"]);
+        assert!(ids(&[]).is_empty());
     }
 }

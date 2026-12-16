@@ -16,7 +16,7 @@ use graph::{MailAttachment, NewAttachment, NewMail, Thread, ThreadKind};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sync::{Attachments, Bodies, Outbox, Request, Status, Target};
+use crate::sync::{Attachments, Bodies, Found, Outbox, Request, Status, Target};
 use crate::{attachment, compose};
 
 /// Messages read from the cache at first and added by each "Show more".
@@ -73,6 +73,11 @@ pub struct MailView {
     status: Status,
     bodies: Bodies,
     attachments: Attachments,
+    found: Found,
+    /// Ids the server found for the last Enter in the search box; the list shows them in place
+    /// of the open folder until the query changes.
+    hits: Option<Vec<String>>,
+    searching: bool,
     seen_bodies: usize,
     search: Entity<InputState>,
     /// What the search box holds: the open folder shows only the messages that match.
@@ -92,6 +97,7 @@ impl MailView {
         bodies: Bodies,
         outbox: Outbox,
         attachments: Attachments,
+        found: Found,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -108,6 +114,9 @@ impl MailView {
             status,
             bodies,
             attachments,
+            found,
+            hits: None,
+            searching: false,
             seen_bodies: 0,
             search,
             query: String::new(),
@@ -127,12 +136,41 @@ impl MailView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::Change = event {
-            self.query = input.read(cx).value().to_string();
-            self.limit = LIST_LIMIT;
-            self.load();
-            cx.notify();
+        match event {
+            InputEvent::Change => {
+                self.query = input.read(cx).value().to_string();
+                self.limit = LIST_LIMIT;
+                self.hits = None;
+                self.searching = false;
+                self.load();
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => self.search_server(cx),
+            _ => {}
         }
+    }
+
+    /// Enter in the search box: ask the server to search every folder.
+    fn search_server(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        match &self.wanted {
+            Some(wanted) => {
+                if let Ok(mut found) = self.found.lock() {
+                    *found = None;
+                }
+                let _ = wanted.send(Request::Search(query));
+                self.searching = true;
+            }
+            None => {
+                if let Ok(mut status) = self.status.lock() {
+                    *status = "Server search is not available in the demo".into();
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Reads the cache again; keeps the open folder and message when they still exist.
@@ -146,11 +184,14 @@ impl MailView {
             self.folder = self.folders.first().map(|folder| folder.id.clone());
             self.selected = None;
         }
-        self.messages = self
-            .folder
-            .as_deref()
-            .and_then(|id| self.store.search_mail(id, &self.query, self.limit).ok())
-            .unwrap_or_default();
+        self.messages = match &self.hits {
+            Some(ids) => self.store.mail_messages_by_ids(ids).unwrap_or_default(),
+            None => self
+                .folder
+                .as_deref()
+                .and_then(|id| self.store.search_mail(id, &self.query, self.limit).ok())
+                .unwrap_or_default(),
+        };
         if !self
             .messages
             .iter()
@@ -172,6 +213,25 @@ impl MailView {
             self.load();
         }
         let mut sent = false;
+        if self.searching {
+            let answer = self.found.lock().ok().and_then(|mut found| found.take());
+            if let Some((query, result)) = answer {
+                // An answer to an older query is dropped.
+                if query == self.query.trim() {
+                    self.searching = false;
+                    match result {
+                        Ok(ids) => self.hits = Some(ids),
+                        Err(error) => {
+                            if let Ok(mut status) = self.status.lock() {
+                                *status = format!("Search failed: {error}");
+                            }
+                        }
+                    }
+                    self.load();
+                    sent = true;
+                }
+            }
+        }
         if self.compose.as_ref().is_some_and(|compose| compose.sending) {
             let result = self.outbox.lock().ok().and_then(|mut outbox| outbox.take());
             let finished = result.is_some();
@@ -592,6 +652,8 @@ impl MailView {
         self.folder = Some(id);
         self.selected = None;
         self.limit = LIST_LIMIT;
+        self.hits = None;
+        self.searching = false;
         self.load();
         cx.notify();
     }
@@ -1054,8 +1116,14 @@ impl MailView {
     /// Beside the folder name: the search count, or the sync state with how many messages the
     /// folder holds so far.
     fn list_status(&self) -> String {
+        if self.searching {
+            return "Searching all folders…".into();
+        }
+        if self.hits.is_some() {
+            return format!("{} found on the server", self.messages.len());
+        }
         if !self.query.trim().is_empty() {
-            return format!("{} found", self.messages.len());
+            return format!("{} found · Enter searches all folders", self.messages.len());
         }
         let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         match &self.folder {
@@ -1469,6 +1537,7 @@ mod tests {
                 bodies,
                 Arc::default(),
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             )
@@ -1502,6 +1571,7 @@ mod tests {
                 None,
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 Arc::default(),
                 window,
@@ -1543,6 +1613,7 @@ mod tests {
                 Some(wanted),
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 Arc::default(),
                 window,
@@ -1639,6 +1710,7 @@ mod tests {
                 bodies,
                 Arc::default(),
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             )
@@ -1669,6 +1741,7 @@ mod tests {
                 None,
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 Arc::default(),
                 window,
@@ -1708,6 +1781,7 @@ mod tests {
                     bodies,
                     Arc::default(),
                     attachments,
+                    Arc::default(),
                     window,
                     cx,
                 )
@@ -1745,6 +1819,7 @@ mod tests {
                 Some(wanted),
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 Arc::default(),
                 window,
@@ -1802,6 +1877,7 @@ mod tests {
                 bodies,
                 Arc::default(),
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             )
@@ -1823,5 +1899,71 @@ mod tests {
         assert!(requests.try_recv().is_err());
         view.update(cx, |view, cx| view.set_flag("demo-1".into(), false, cx));
         assert_eq!(flagged(cx), before);
+    }
+
+    #[gpui_kit::test]
+    fn enter_asks_the_server_and_its_hits_replace_the_list(cx: &mut TestAppContext) {
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let found = Arc::new(Mutex::new(None));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view({
+            let found = found.clone();
+            move |window, cx| {
+                MailView::new(
+                    store,
+                    Some(wanted),
+                    Arc::default(),
+                    bodies,
+                    Arc::default(),
+                    Arc::default(),
+                    found,
+                    window,
+                    cx,
+                )
+            }
+        });
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.messages
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Nothing to search for: nothing asked.
+        view.update(cx, |view, cx| view.search_server(cx));
+        assert!(requests.try_recv().is_err());
+
+        view.update(cx, |view, _| {
+            view.query = " inv ".into();
+            view.load();
+        });
+        // The cache search already narrows the folder while typing.
+        let local = shown(cx);
+        assert!(local.len() < 24 && local.len() > 2);
+        view.update(cx, |view, cx| view.search_server(cx));
+        match requests.try_recv() {
+            Ok(Request::Search(query)) => assert_eq!(query, "inv"),
+            _ => panic!("expected a Search request"),
+        }
+        // The answer to an older query is dropped; the list stays the folder's.
+        *found.lock().unwrap() = Some(("old".into(), Ok(vec!["demo-1".into()])));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert_eq!(shown(cx), local);
+        // The answer to this one replaces the list, oldest message last, unknown ids ignored.
+        *found.lock().unwrap() = Some((
+            "inv".into(),
+            Ok(vec!["demo-3".into(), "demo-1".into(), "missing".into()]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert_eq!(shown(cx), ["demo-1", "demo-3"]);
+        // Another folder leaves the server results.
+        view.update(cx, |view, cx| view.select_folder("inbox".into(), cx));
+        assert_eq!(shown(cx), local);
     }
 }

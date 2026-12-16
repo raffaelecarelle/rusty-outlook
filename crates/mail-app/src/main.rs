@@ -124,6 +124,7 @@ fn main() {
     let bodies = Arc::new(Mutex::new(HashMap::new()));
     let outbox = Arc::new(Mutex::new(None));
     let attachments = Arc::new(Mutex::new(HashMap::new()));
+    let found = Arc::new(Mutex::new(None));
     let (store, wanted) = match option("--endpoint") {
         None => {
             let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
@@ -142,6 +143,7 @@ fn main() {
                     bodies.clone(),
                     attachments.clone(),
                     outbox.clone(),
+                    found.clone(),
                 );
                 (store, Some(wanted))
             }
@@ -176,6 +178,7 @@ fn main() {
                         bodies,
                         outbox,
                         attachments,
+                        found,
                         window,
                         cx,
                     )

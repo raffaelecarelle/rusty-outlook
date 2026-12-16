@@ -31,6 +31,10 @@ enum Command {
     MailFolders,
     /// Outlook: send one mail to the mailbox itself, then toggle its read flag. Changes the mailbox.
     MailSelftest,
+    /// Outlook: search every folder on the server; counts only, no subjects or senders.
+    MailSearch {
+        query: String,
+    },
     /// Outlook: sync one folder into an in-memory cache twice (full, then delta); counts only.
     MailSync {
         /// Part of the folder name, case-insensitive.
@@ -79,6 +83,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailInbox
             | Command::RestGet { .. }
             | Command::MailSelftest
+            | Command::MailSearch { .. }
             | Command::MailSync { .. }
     ) {
         let session =
@@ -94,6 +99,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailInbox
         | Command::RestGet { .. }
         | Command::MailSelftest
+        | Command::MailSearch { .. }
         | Command::MailSync { .. } => {
             unreachable!()
         }
@@ -202,6 +208,24 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     body.get("@odata.deltaLink").is_some()
                 );
             }
+        }
+        Command::MailSearch { query } => {
+            let mail = graph::OutlookMail::new(session);
+            let started = Instant::now();
+            let hits = mail.search(&query).await?;
+            let folders: std::collections::HashSet<_> = hits
+                .iter()
+                .filter_map(|m| m.parent_folder_id.as_deref())
+                .collect();
+            let newest_first = hits
+                .windows(2)
+                .all(|pair| pair[0].received_date_time >= pair[1].received_date_time);
+            println!(
+                "hits: {}, in {} folders, newest first: {newest_first}, {} ms",
+                hits.len(),
+                folders.len(),
+                started.elapsed().as_millis()
+            );
         }
         Command::MailSync {
             folder,

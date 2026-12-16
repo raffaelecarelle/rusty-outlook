@@ -18,6 +18,8 @@ pub type Status = Arc<Mutex<String>>;
 /// Result of the last send: `None` while it runs or before any.
 pub type Outbox = Arc<Mutex<Option<Result<(), String>>>>;
 pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
+/// The last server search: its query, and the ids found or why it failed.
+pub type Found = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
 /// The file attachments of the messages opened so far, by message id.
 pub type Attachments = Arc<Mutex<HashMap<String, Vec<MailAttachment>>>>;
 
@@ -51,6 +53,8 @@ pub enum Request {
     Send(NewMail),
     /// Move the message; the cache drops it once the server has.
     Move(String, Target),
+    /// Search every folder on the server; the answer lands in `Found`, and the messages in the cache.
+    Search(String),
     /// Download the attachment (of this message) into the Downloads folder.
     Save(String, MailAttachment),
 }
@@ -73,6 +77,7 @@ pub fn spawn(
     bodies: Bodies,
     attachments: Attachments,
     outbox: Outbox,
+    found: Found,
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
@@ -88,6 +93,7 @@ pub fn spawn(
                     &bodies,
                     &attachments,
                     &outbox,
+                    &found,
                     requests,
                     folder_tx
                 ),
@@ -145,12 +151,13 @@ async fn serve(
     bodies: &Bodies,
     attachments: &Attachments,
     outbox: &Outbox,
+    found: &Found,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
 ) {
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
-        let (mut wanted_folder, mut wanted_body) = (None, None);
+        let (mut wanted_folder, mut wanted_body, mut wanted_search) = (None, None, None);
         let (mut reads, mut flags, mut moves, mut sends, mut saves) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
@@ -158,6 +165,7 @@ async fn serve(
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
+                Request::Search(query) => wanted_search = Some(query),
                 Request::Read(id, read) => reads.push((id, read)),
                 Request::Flag(id, flagged) => flags.push((id, flagged)),
                 Request::Move(id, target) => moves.push((id, target)),
@@ -192,6 +200,12 @@ async fn serve(
                     let _ = store.remove_mail(&id);
                 }
                 Err(error) => say(status, format!("Could not move the message: {error}")),
+            }
+        }
+        if let Some(query) = wanted_search {
+            let result = search(mail, store, &query).await;
+            if let Ok(mut found) = found.lock() {
+                *found = Some((query, result));
             }
         }
         if let Some(id) = wanted_folder {
@@ -260,4 +274,29 @@ async fn save(mail: &OutlookMail, message: &str, file: &MailAttachment) -> Strin
         ),
         Err(error) => format!("Could not save {}: {error}", file.name),
     }
+}
+
+/// Searches the server and puts what it found into the cache, so the list and the actions on a
+/// message work as for any other. Only messages of known folders are kept (the cache ties a
+/// message to its folder). Returns their ids, in the server's order.
+async fn search(mail: &OutlookMail, store: &Store, query: &str) -> Result<Vec<String>, String> {
+    let items = mail
+        .search(query)
+        .await
+        .map_err(|error| error.to_string())?;
+    let folders: std::collections::HashSet<String> = store
+        .mail_folders()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|folder| folder.id)
+        .collect();
+    let records: Vec<_> = items
+        .into_iter()
+        .filter_map(mail_sync::found_record)
+        .filter(|record| folders.contains(&record.folder_id))
+        .collect();
+    store
+        .apply_mail_changes(&records, &[])
+        .map_err(|error| error.to_string())?;
+    Ok(records.into_iter().map(|record| record.id).collect())
 }

@@ -145,6 +145,13 @@ fn split(folder_id: &str, items: Vec<MailMessage>) -> (Vec<MailMessageRecord>, V
     (upserts, removed)
 }
 
+/// A message found by a search as a cache record, in the folder it names; `None` when it
+/// names none.
+pub fn found_record(message: MailMessage) -> Option<MailMessageRecord> {
+    let folder = message.parent_folder_id.clone()?;
+    Some(record(&folder, message))
+}
+
 fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
     let flagged = message.is_flagged();
     let to: Vec<String> = message
@@ -412,5 +419,17 @@ mod tests {
             Some("d1")
         );
         assert_eq!(store.mail_message_count("inbox").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_found_message_lands_in_its_own_folder() {
+        let mut item = message("a", false, T1);
+        item["ParentFolderId"] = json!("archive");
+        let record = found_record(serde_json::from_value(item).unwrap()).unwrap();
+        assert_eq!(
+            (record.id.as_str(), record.folder_id.as_str()),
+            ("a", "archive")
+        );
+        assert!(found_record(serde_json::from_value(message("b", true, T2)).unwrap()).is_none());
     }
 }
