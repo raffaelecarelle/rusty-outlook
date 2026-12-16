@@ -12,7 +12,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use graph::{MailAttachment, NewAttachment, NewMail};
+use graph::{MailAttachment, NewAttachment, NewMail, Thread, ThreadKind};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -55,6 +55,8 @@ struct Compose {
     body: Entity<TextareaState>,
     /// Files to send with the message.
     files: Vec<NewAttachment>,
+    /// The message this one answers or forwards.
+    thread: Option<Thread>,
     sending: bool,
     error: Option<String>,
 }
@@ -239,6 +241,17 @@ impl MailView {
             // Reply and Forward need a message.
             _ => return,
         };
+        let thread = match (kind, &source) {
+            (ComposeKind::Reply, Some(message)) => Some(Thread {
+                kind: ThreadKind::Reply,
+                message_id: message.id.clone(),
+            }),
+            (ComposeKind::Forward, Some(message)) => Some(Thread {
+                kind: ThreadKind::Forward,
+                message_id: message.id.clone(),
+            }),
+            _ => None,
+        };
         let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name@example.com, …"));
         to_input.update(cx, |input, cx| input.set_value(to, window, cx));
         // ponytail: Cc and Bcc are always shown; Outlook hides them behind links.
@@ -260,6 +273,7 @@ impl MailView {
             subject: subject_input,
             body,
             files: Vec::new(),
+            thread,
             sending: false,
             error: None,
         });
@@ -329,6 +343,7 @@ impl MailView {
         let subject = compose.subject.read(cx).value().to_string();
         let body = compose.body.read(cx).value().to_string();
         let files = compose.files.clone();
+        let thread = compose.thread.clone();
         let lists = compose::recipients(&to).and_then(|to| {
             Ok((
                 to,
@@ -354,6 +369,7 @@ impl MailView {
             cc,
             bcc,
             attachments: files,
+            thread,
             save_to_sent: true,
         };
         match &self.wanted {
@@ -1592,6 +1608,13 @@ mod tests {
                 assert_eq!(draft.bcc, ["e@example.test"]);
                 assert_eq!(draft.subject, "Re: Invoice 2026-114 #2");
                 assert!(!draft.html && draft.save_to_sent);
+                assert_eq!(
+                    draft.thread,
+                    Some(graph::Thread {
+                        kind: graph::ThreadKind::Reply,
+                        message_id: "demo-1".into()
+                    })
+                );
             }
             _ => panic!("expected a Send request"),
         }

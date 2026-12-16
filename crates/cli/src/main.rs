@@ -249,7 +249,8 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 html: false,
                 to: vec![me.clone()],
                 cc: vec![me.clone()],
-                bcc: vec![me],
+                bcc: vec![me.clone()],
+                thread: None,
                 attachments: vec![graph::NewAttachment {
                     name: "selftest.txt".into(),
                     content_type: "text/plain".into(),
@@ -298,6 +299,52 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 let now = mail.message(&message.id).await?.is_flagged();
                 println!("set_flag({flagged}) -> server says {now}");
             }
+            // A reply in the thread, again to the account itself: it must land in the same
+            // conversation, and the server's draft must not be left behind in Drafts.
+            let reply_subject = format!("Re: {subject}");
+            mail.send(&graph::NewMail {
+                subject: reply_subject.clone(),
+                body: "Automated reply of rusty-outlook selftest. Safe to delete.".into(),
+                to: vec![me],
+                thread: Some(graph::Thread {
+                    kind: graph::ThreadKind::Reply,
+                    message_id: message.id.clone(),
+                }),
+                save_to_sent: true,
+                ..Default::default()
+            })
+            .await?;
+            println!("reply: accepted");
+            let mut reply = None;
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                reply = mail
+                    .messages("inbox", 10)
+                    .await?
+                    .items
+                    .into_iter()
+                    .find(|m| m.subject.as_deref() == Some(reply_subject.as_str()));
+                if reply.is_some() {
+                    break;
+                }
+            }
+            match reply {
+                Some(reply) => println!(
+                    "reply arrived, same conversation: {}",
+                    reply.conversation_id.is_some()
+                        && reply.conversation_id == message.conversation_id
+                ),
+                None => println!("reply did not arrive within 60 s"),
+            }
+            let drafts = mail.messages("drafts", 10).await?;
+            println!(
+                "drafts left behind: {}",
+                drafts
+                    .items
+                    .iter()
+                    .filter(|m| m.subject.as_deref() == Some(reply_subject.as_str()))
+                    .count()
+            );
             println!(
                 "test message left in the inbox, subject starts with 'rusty-outlook selftest'"
             );

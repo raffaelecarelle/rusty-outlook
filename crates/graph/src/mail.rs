@@ -189,7 +189,23 @@ pub struct NewAttachment {
     pub bytes: Vec<u8>,
 }
 
-/// A message to send. `html` picks the body type.
+/// Whether a new message answers or forwards another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadKind {
+    Reply,
+    Forward,
+}
+
+/// The message a new one continues. The server makes the draft, so the conversation and the
+/// `In-Reply-To` and `References` headers are right, and a forward keeps the original's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    pub kind: ThreadKind,
+    pub message_id: String,
+}
+
+/// A message to send. `html` picks the body type. With a `thread` it goes through a server-made
+/// draft (always saved in Sent Items, so `save_to_sent` does not apply).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewMail {
     pub subject: String,
@@ -199,6 +215,7 @@ pub struct NewMail {
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
     pub attachments: Vec<NewAttachment>,
+    pub thread: Option<Thread>,
     pub save_to_sent: bool,
 }
 
@@ -248,6 +265,18 @@ pub(crate) fn attachment_url(message: &str, attachment: &str) -> String {
     )
 }
 
+pub(crate) fn create_draft_url(message: &str, kind: ThreadKind) -> String {
+    let action = match kind {
+        ThreadKind::Reply => "createreply",
+        ThreadKind::Forward => "createforward",
+    };
+    format!("{}/{action}", message_url(message))
+}
+
+pub(crate) fn send_draft_url(draft: &str) -> String {
+    format!("{}/send", message_url(draft))
+}
+
 pub(crate) fn send_url() -> String {
     format!("{API}/me/sendmail")
 }
@@ -275,26 +304,39 @@ fn recipients(addresses: &[String]) -> Vec<Value> {
         .collect()
 }
 
-pub fn send_mail_body(mail: &NewMail) -> Value {
+fn attachment_json(file: &NewAttachment) -> Value {
     json!({
-        "Message": {
-            "Subject": mail.subject,
-            "Body": {
-                "ContentType": if mail.html { "HTML" } else { "Text" },
-                "Content": mail.body,
-            },
-            "ToRecipients": recipients(&mail.to),
-            "CcRecipients": recipients(&mail.cc),
-            "BccRecipients": recipients(&mail.bcc),
-            "Attachments": mail.attachments.iter().map(|file| json!({
-                "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
-                "Name": file.name,
-                "ContentType": file.content_type,
-                "ContentBytes": STANDARD.encode(&file.bytes),
-            })).collect::<Vec<_>>(),
-        },
-        "SaveToSentItems": mail.save_to_sent,
+        "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+        "Name": file.name,
+        "ContentType": file.content_type,
+        "ContentBytes": STANDARD.encode(&file.bytes),
     })
+}
+
+/// The editable fields of a message, as `sendmail` takes them and as a draft is patched.
+fn message_json(mail: &NewMail) -> Value {
+    json!({
+        "Subject": mail.subject,
+        "Body": {
+            "ContentType": if mail.html { "HTML" } else { "Text" },
+            "Content": mail.body,
+        },
+        "ToRecipients": recipients(&mail.to),
+        "CcRecipients": recipients(&mail.cc),
+        "BccRecipients": recipients(&mail.bcc),
+    })
+}
+
+pub fn send_mail_body(mail: &NewMail) -> Value {
+    let mut message = message_json(mail);
+    message["Attachments"] = mail.attachments.iter().map(attachment_json).collect();
+    json!({ "Message": message, "SaveToSentItems": mail.save_to_sent })
+}
+
+/// What to patch into the draft the server made for a reply or forward. Attachments are
+/// posted one by one; the draft keeps the ones the server put there.
+pub fn draft_patch_body(mail: &NewMail) -> Value {
+    message_json(mail)
 }
 
 /// Outlook mail for one signed-in Outlook web session (`SessionConfig::for_outlook`).
@@ -459,6 +501,60 @@ impl OutlookMail {
         Ok(())
     }
 
+    /// Reply or forward: the server makes the draft of the original message, then the draft takes
+    /// the text, recipients and files of `mail` and is sent. A failure after the draft exists
+    /// deletes it, so nothing is left in Drafts.
+    async fn send_in_thread(&self, mail: &NewMail, thread: &Thread) -> Result<()> {
+        let url = create_draft_url(&thread.message_id, thread.kind);
+        ensure_outlook_url(&url)?;
+        let read = Scope::new(RESOURCE, READ_SCOPE);
+        let draft = self
+            .session
+            .request(Method::Post, &url, &read, Some(json!({})))
+            .await?;
+        let id = draft.body["Id"]
+            .as_str()
+            .ok_or_else(|| Error::Decode("no Id for the draft".into()))?
+            .to_owned();
+        let finish = async {
+            self.session
+                .request(
+                    Method::Patch,
+                    &message_url(&id),
+                    &read,
+                    Some(draft_patch_body(mail)),
+                )
+                .await?;
+            for file in &mail.attachments {
+                self.session
+                    .request(
+                        Method::Post,
+                        &format!("{}/attachments", message_url(&id)),
+                        &read,
+                        Some(attachment_json(file)),
+                    )
+                    .await?;
+            }
+            self.session
+                .request(
+                    Method::Post,
+                    &send_draft_url(&id),
+                    &Scope::new(RESOURCE, SEND_SCOPE),
+                    Some(json!({})),
+                )
+                .await?;
+            Ok::<_, Error>(())
+        };
+        let outcome = finish.await;
+        if outcome.is_err() {
+            let _ = self
+                .session
+                .request(Method::Delete, &message_url(&id), &read, None)
+                .await;
+        }
+        outcome
+    }
+
     /// Flags a message for follow-up, or clears the flag.
     pub async fn set_flag(&self, id: &str, flagged: bool) -> Result<()> {
         let status = if flagged { "Flagged" } else { "NotFlagged" };
@@ -475,6 +571,9 @@ impl OutlookMail {
 
     /// Verified: the mail arrives (`SaveToSentItems` false keeps it out of Sent Items).
     pub async fn send(&self, mail: &NewMail) -> Result<()> {
+        if let Some(thread) = &mail.thread {
+            return self.send_in_thread(mail, thread).await;
+        }
         self.session
             .request(
                 Method::Post,
@@ -581,6 +680,7 @@ mod tests {
                 content_type: "text/plain".into(),
                 bytes: b"hi".to_vec(),
             }],
+            thread: None,
             save_to_sent: true,
         });
         assert_eq!(body["Message"]["Body"]["ContentType"], "HTML");
@@ -629,5 +729,39 @@ mod tests {
                 encode("a==")
             )
         );
+    }
+
+    #[test]
+    fn a_thread_goes_through_a_draft_of_the_original() {
+        assert_eq!(
+            create_draft_url("m/1", ThreadKind::Reply),
+            format!("{API}/me/messages/{}/createreply", encode("m/1"))
+        );
+        assert!(create_draft_url("m1", ThreadKind::Forward).ends_with("/m1/createforward"));
+        assert!(send_draft_url("d1").ends_with("/messages/d1/send"));
+        let patch = draft_patch_body(&NewMail {
+            subject: "Re: Hi".into(),
+            body: "text".into(),
+            to: vec!["a@example.test".into()],
+            bcc: vec!["b@example.test".into()],
+            attachments: vec![NewAttachment {
+                name: "a.txt".into(),
+                content_type: "text/plain".into(),
+                bytes: vec![],
+            }],
+            ..Default::default()
+        });
+        assert_eq!(patch["Subject"], "Re: Hi");
+        assert_eq!(patch["Body"]["ContentType"], "Text");
+        assert_eq!(
+            patch["ToRecipients"][0]["EmailAddress"]["Address"],
+            "a@example.test"
+        );
+        assert_eq!(
+            patch["BccRecipients"][0]["EmailAddress"]["Address"],
+            "b@example.test"
+        );
+        // Files are posted to the draft one by one, not patched in.
+        assert!(patch.get("Attachments").is_none());
     }
 }
