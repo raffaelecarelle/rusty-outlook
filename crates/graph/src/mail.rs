@@ -143,6 +143,7 @@ pub struct NewMail {
     pub html: bool,
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    pub bcc: Vec<String>,
     pub save_to_sent: bool,
 }
 
@@ -214,6 +215,7 @@ pub fn send_mail_body(mail: &NewMail) -> Value {
             },
             "ToRecipients": recipients(&mail.to),
             "CcRecipients": recipients(&mail.cc),
+            "BccRecipients": recipients(&mail.bcc),
         },
         "SaveToSentItems": mail.save_to_sent,
     })
@@ -451,7 +453,8 @@ mod tests {
             body: "<b>x</b>".into(),
             html: true,
             to: vec!["a@example.test".into()],
-            cc: vec![],
+            cc: vec!["c@example.test".into()],
+            bcc: vec!["b@example.test".into()],
             save_to_sent: true,
         });
         assert_eq!(body["Message"]["Body"]["ContentType"], "HTML");
@@ -459,7 +462,14 @@ mod tests {
             body["Message"]["ToRecipients"][0]["EmailAddress"]["Address"],
             "a@example.test"
         );
-        assert_eq!(body["Message"]["CcRecipients"], json!([]));
+        assert_eq!(
+            body["Message"]["CcRecipients"][0]["EmailAddress"]["Address"],
+            "c@example.test"
+        );
+        assert_eq!(
+            body["Message"]["BccRecipients"][0]["EmailAddress"]["Address"],
+            "b@example.test"
+        );
         assert_eq!(body["SaveToSentItems"], true);
     }
 }

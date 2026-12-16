@@ -247,6 +247,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 html: false,
                 to: vec![mail.my_address().await?],
                 cc: vec![],
+                bcc: vec![],
                 save_to_sent: false,
             })
             .await?;

@@ -49,6 +49,8 @@ enum ComposeKind {
 struct Compose {
     title: &'static str,
     to: Entity<InputState>,
+    cc: Entity<InputState>,
+    bcc: Entity<InputState>,
     subject: Entity<InputState>,
     body: Entity<TextareaState>,
     sending: bool,
@@ -229,6 +231,9 @@ impl MailView {
         };
         let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name@example.com, …"));
         to_input.update(cx, |input, cx| input.set_value(to, window, cx));
+        // ponytail: Cc and Bcc are always shown; Outlook hides them behind links.
+        let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+        let bcc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
         let subject_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a subject"));
         subject_input.update(cx, |input, cx| input.set_value(subject, window, cx));
         let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(10, 30));
@@ -240,6 +245,8 @@ impl MailView {
         self.compose = Some(Compose {
             title,
             to: to_input,
+            cc: cc_input,
+            bcc: bcc_input,
             subject: subject_input,
             body,
             sending: false,
@@ -256,10 +263,19 @@ impl MailView {
             return;
         }
         let to = compose.to.read(cx).value().to_string();
+        let cc = compose.cc.read(cx).value().to_string();
+        let bcc = compose.bcc.read(cx).value().to_string();
         let subject = compose.subject.read(cx).value().to_string();
         let body = compose.body.read(cx).value().to_string();
-        let to = match compose::recipients(&to) {
-            Ok(to) => to,
+        let lists = compose::recipients(&to).and_then(|to| {
+            Ok((
+                to,
+                compose::optional_recipients(&cc)?,
+                compose::optional_recipients(&bcc)?,
+            ))
+        });
+        let (to, cc, bcc) = match lists {
+            Ok(lists) => lists,
             Err(error) => {
                 if let Some(compose) = &mut self.compose {
                     compose.error = Some(error);
@@ -273,7 +289,8 @@ impl MailView {
             body,
             html: false,
             to,
-            cc: Vec::new(),
+            cc,
+            bcc,
             save_to_sent: true,
         };
         match &self.wanted {
@@ -377,6 +394,20 @@ impl MailView {
             .child(field(
                 "To",
                 Input::new(&compose.to)
+                    .appearance(false)
+                    .bordered(false)
+                    .into_any_element(),
+            ))
+            .child(field(
+                "Cc",
+                Input::new(&compose.cc)
+                    .appearance(false)
+                    .bordered(false)
+                    .into_any_element(),
+            ))
+            .child(field(
+                "Bcc",
+                Input::new(&compose.bcc)
                     .appearance(false)
                     .bordered(false)
                     .into_any_element(),
@@ -1312,11 +1343,34 @@ mod tests {
         assert_eq!(subject, "Re: Invoice 2026-114 #2");
         assert!(body.contains("Bob Sample wrote:\n> Hi,"), "{body}");
 
+        // A bad Cc keeps the composer open and sends nothing.
+        let set = |cx: &mut gpui_kit::VisualTestContext, cc: &str, bcc: &str| {
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    let compose = view.compose.as_ref().unwrap();
+                    compose
+                        .cc
+                        .update(cx, |input, cx| input.set_value(cc, window, cx));
+                    compose
+                        .bcc
+                        .update(cx, |input, cx| input.set_value(bcc, window, cx));
+                })
+            });
+        };
+        set(cx, "nobody", "");
+        view.update(cx, |view, cx| view.send_compose(cx));
+        assert!(requests.try_recv().is_err());
+        let error = view.read_with(cx, |view, _| view.compose.as_ref().unwrap().error.clone());
+        assert_eq!(error.as_deref(), Some("\"nobody\" is not an email address"));
+
         // No recipient typed over: the reply's own is used; send it.
+        set(cx, "c@example.test; d@example.test", "e@example.test");
         view.update(cx, |view, cx| view.send_compose(cx));
         match requests.try_recv() {
             Ok(Request::Send(draft)) => {
                 assert_eq!(draft.to, ["bob@example.test"]);
+                assert_eq!(draft.cc, ["c@example.test", "d@example.test"]);
+                assert_eq!(draft.bcc, ["e@example.test"]);
                 assert_eq!(draft.subject, "Re: Invoice 2026-114 #2");
                 assert!(!draft.html && draft.save_to_sent);
             }

@@ -64,6 +64,14 @@ pub fn recipients(text: &str) -> Result<Vec<String>, String> {
     Ok(list)
 }
 
+/// Like [`recipients`], but an empty list is fine (the Cc and Bcc fields).
+pub fn optional_recipients(text: &str) -> Result<Vec<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    recipients(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +103,7 @@ mod tests {
         assert!(recipients("a@b").is_err());
         assert!(recipients("@x.org").is_err());
         assert!(recipients("a@b@c.org").is_err());
+        assert!(optional_recipients(" ").unwrap().is_empty());
+        assert!(optional_recipients("nobody").is_err());
     }
 }
