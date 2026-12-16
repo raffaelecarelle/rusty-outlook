@@ -4936,6 +4936,7 @@ dependencies = [
  "gpui-kit",
  "graph",
  "mail-sync",
+ "scraper",
  "session",
  "store",
  "tokio",

@@ -1,9 +1,11 @@
 //! Rusty Outlook: a native Outlook mail client. `--demo` runs on synthetic data.
 
+mod body;
 mod demo;
 mod sync;
 mod view;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,10 +52,16 @@ fn endpoint() -> Option<String> {
 fn main() {
     let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
     let status = Arc::new(Mutex::new(String::new()));
+    let bodies = Arc::new(Mutex::new(HashMap::new()));
     let wanted = match endpoint() {
-        Some(endpoint) => Some(sync::spawn(endpoint, store.clone(), status.clone())),
+        Some(endpoint) => Some(sync::spawn(
+            endpoint,
+            store.clone(),
+            status.clone(),
+            bodies.clone(),
+        )),
         None => {
-            demo::fill(&store);
+            demo::fill(&store, &bodies);
             None
         }
     };
@@ -71,15 +79,20 @@ fn main() {
             cx.set_quit_mode(QuitMode::Explicit);
             let options = window_options(cx);
             let (_, view) = gpui_kit::open_window(options, cx, move |_, cx| {
-                cx.new(|_| MailView::new(store, wanted, status))
+                cx.new(|_| MailView::new(store, wanted, status, bodies))
             })
             .expect("failed to open the window");
             // The sync thread writes the cache; read it again now and then.
             let view = view.downgrade();
             cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    if view.update(cx, |view, cx| view.reload(cx)).is_err() {
+                for tick in 0u32.. {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if view
+                        .update(cx, |view, cx| view.tick(tick % 4 == 3, cx))
+                        .is_err()
+                    {
                         break;
                     }
                 }

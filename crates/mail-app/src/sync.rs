@@ -1,15 +1,29 @@
-//! Background sync of the signed-in Outlook mailbox into the shared cache.
+//! Background sync of the signed-in Outlook mailbox into the shared cache, plus message bodies
+//! on demand.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use graph::OutlookMail;
 use session::{Session, SessionConfig};
 use store::Store;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+
+use crate::body;
 
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
+/// Plain-text bodies by message id, or why one could not be loaded.
+pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
+
+pub enum Request {
+    /// Sync this folder next.
+    Folder(String),
+    /// Fetch this message's body.
+    Body(String),
+}
 
 const POLL: Duration = Duration::from_secs(60);
 
@@ -19,10 +33,14 @@ fn say(status: &Status, text: impl Into<String>) {
     }
 }
 
-/// Starts the sync thread. Send a folder id to sync that folder next; the open folder is
-/// read again every minute.
-pub fn spawn(endpoint: String, store: Arc<Store>, status: Status) -> UnboundedSender<String> {
-    let (wanted, mut requests) = unbounded_channel::<String>();
+/// Starts the sync thread. The open folder is read again every minute.
+pub fn spawn(
+    endpoint: String,
+    store: Arc<Store>,
+    status: Status,
+    bodies: Bodies,
+) -> UnboundedSender<Request> {
+    let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -37,44 +55,93 @@ pub fn spawn(endpoint: String, store: Arc<Store>, status: Status) -> UnboundedSe
                 Err(error) => return say(&status, format!("Cannot connect: {error}")),
             };
             let mail = OutlookMail::new(session);
-            let mut current: Option<String> = None;
-            loop {
-                say(&status, "Syncing…");
-                let outcome = async {
-                    mail_sync::sync_folders(&mail, &store).await?;
-                    if current.is_none() {
-                        current = store
-                            .mail_folders()?
-                            .first()
-                            .map(|folder| folder.id.clone());
-                    }
-                    if let Some(id) = &current {
-                        mail_sync::sync_folder(&mail, &store, id).await?;
-                    }
-                    Ok::<_, mail_sync::Error>(())
-                }
-                .await;
-                say(
-                    &status,
-                    match outcome {
-                        Ok(()) => String::new(),
-                        Err(error) => format!("Sync failed: {error}"),
-                    },
-                );
-                match tokio::time::timeout(POLL, requests.recv()).await {
-                    Ok(Some(id)) => {
-                        // Several clicks while syncing: the last one wins.
-                        let mut last = id;
-                        while let Ok(next) = requests.try_recv() {
-                            last = next;
-                        }
-                        current = Some(last);
-                    }
-                    Ok(None) => return,
-                    Err(_) => {}
-                }
-            }
+            let (folder_tx, folder_rx) = watch::channel(None::<String>);
+            // Same task, so a long folder sync never holds up a body.
+            tokio::join!(
+                sync_loop(&mail, &store, &status, folder_rx),
+                serve(&mail, &bodies, requests, folder_tx),
+            );
         });
     });
     wanted
+}
+
+async fn sync_loop(
+    mail: &OutlookMail,
+    store: &Store,
+    status: &Status,
+    mut folder: watch::Receiver<Option<String>>,
+) {
+    loop {
+        let mut current = folder.borrow_and_update().clone();
+        say(status, "Syncing…");
+        let round = async {
+            mail_sync::sync_folders(mail, store).await?;
+            if current.is_none() {
+                current = store
+                    .mail_folders()?
+                    .first()
+                    .map(|folder| folder.id.clone());
+            }
+            if let Some(id) = &current {
+                mail_sync::sync_folder(mail, store, id).await?;
+            }
+            Ok::<_, mail_sync::Error>(())
+        };
+        tokio::select! {
+            outcome = round => say(status, match outcome {
+                Ok(()) => String::new(),
+                Err(error) => format!("Sync failed: {error}"),
+            }),
+            // A click on another folder drops the round; what it stored stays.
+            // ponytail: a 20k folder left half-synced starts its first round again on return.
+            changed = folder.changed() => {
+                if changed.is_err() { return }
+                continue;
+            }
+        }
+        tokio::select! {
+            changed = folder.changed() => if changed.is_err() { return },
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
+async fn serve(
+    mail: &OutlookMail,
+    bodies: &Bodies,
+    mut requests: UnboundedReceiver<Request>,
+    folder: watch::Sender<Option<String>>,
+) {
+    while let Some(first) = requests.recv().await {
+        // Several clicks in a row: only the last folder and the last body matter.
+        let (mut wanted_folder, mut wanted_body) = (None, None);
+        let queued = std::iter::from_fn(|| requests.try_recv().ok());
+        for request in std::iter::once(first).chain(queued) {
+            match request {
+                Request::Folder(id) => wanted_folder = Some(id),
+                Request::Body(id) => wanted_body = Some(id),
+            }
+        }
+        if let Some(id) = wanted_folder {
+            let _ = folder.send(Some(id));
+        }
+        let Some(id) = wanted_body else { continue };
+        let known = bodies
+            .lock()
+            .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(_))));
+        if known {
+            continue;
+        }
+        let outcome = match mail.message(&id).await {
+            Ok(message) => Ok(message
+                .body
+                .map(|body| body::to_text(&body.content_type, &body.content))
+                .unwrap_or_default()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Ok(mut bodies) = bodies.lock() {
+            bodies.insert(id, outcome);
+        }
+    }
 }

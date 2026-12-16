@@ -2,6 +2,8 @@
 
 use store::{MailFolderRecord, MailMessageRecord, Store};
 
+use crate::sync::Bodies;
+
 const FOLDERS: [&str; 5] = ["Inbox", "Drafts", "Sent Items", "Archive", "Deleted Items"];
 const PEOPLE: [(&str, &str); 4] = [
     ("Ann Example", "ann@example.test"),
@@ -18,7 +20,7 @@ const SUBJECTS: [&str; 6] = [
     "Re: design review",
 ];
 
-pub fn fill(store: &Store) {
+pub fn fill(store: &Store, bodies: &Bodies) {
     let folders: Vec<MailFolderRecord> = FOLDERS
         .iter()
         .map(|name| MailFolderRecord {
@@ -54,4 +56,17 @@ pub fn fill(store: &Store) {
         })
         .collect();
     store.apply_mail_changes(&messages, &[]).unwrap();
+    let mut bodies = bodies.lock().unwrap();
+    for message in &messages {
+        bodies.insert(
+            message.id.clone(),
+            Ok(format!(
+                "Hi,\n\nthis is the body of \"{}\", written for the demo.\n\nIt has a few paragraphs so the \
+                 reading pane has something to wrap and scroll. Nothing here comes from a real \
+                 mailbox.\n\n- first point\n- second point\n\nThanks,\n{}",
+                message.subject,
+                message.from_name.as_deref().unwrap_or_default()
+            )),
+        );
+    }
 }

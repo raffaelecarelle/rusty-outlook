@@ -14,7 +14,7 @@ use gpui_kit::*;
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sync::Status;
+use crate::sync::{Bodies, Request, Status};
 
 const LIST_LIMIT: usize = 200;
 const TITLE_BAR_HEIGHT: f32 = 48.;
@@ -42,12 +42,19 @@ pub struct MailView {
     selected: Option<String>,
     unread_only: bool,
     /// Asks the sync thread to read a folder; `None` in demo mode.
-    wanted: Option<UnboundedSender<String>>,
+    wanted: Option<UnboundedSender<Request>>,
     status: Status,
+    bodies: Bodies,
+    seen_bodies: usize,
 }
 
 impl MailView {
-    pub fn new(store: Arc<Store>, wanted: Option<UnboundedSender<String>>, status: Status) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        wanted: Option<UnboundedSender<Request>>,
+        status: Status,
+        bodies: Bodies,
+    ) -> Self {
         let mut view = MailView {
             store,
             folders: Vec::new(),
@@ -57,6 +64,8 @@ impl MailView {
             unread_only: false,
             wanted,
             status,
+            bodies,
+            seen_bodies: 0,
         };
         view.load();
         view
@@ -87,14 +96,21 @@ impl MailView {
         }
     }
 
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.load();
-        cx.notify();
+    /// Called twice a second: a new body redraws at once, the cache is read again when `full`.
+    pub fn tick(&mut self, full: bool, cx: &mut Context<Self>) {
+        let bodies = self.bodies.lock().map(|bodies| bodies.len()).unwrap_or(0);
+        if full {
+            self.load();
+        }
+        if full || bodies != self.seen_bodies {
+            cx.notify();
+        }
+        self.seen_bodies = bodies;
     }
 
     fn select_folder(&mut self, id: String, cx: &mut Context<Self>) {
         if let Some(wanted) = &self.wanted {
-            let _ = wanted.send(id.clone());
+            let _ = wanted.send(Request::Folder(id.clone()));
         }
         self.folder = Some(id);
         self.selected = None;
@@ -103,6 +119,15 @@ impl MailView {
     }
 
     fn select_message(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(wanted) = &self.wanted {
+            let known = self
+                .bodies
+                .lock()
+                .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(_))));
+            if !known {
+                let _ = wanted.send(Request::Body(id.clone()));
+            }
+        }
         self.selected = Some(id);
         cx.notify();
     }
@@ -515,6 +540,33 @@ impl MailView {
             )
     }
 
+    /// The body as lines, scrollable; the preview until the body arrives.
+    fn body(&self, message: &MailMessageRecord) -> impl IntoElement {
+        let loaded = self
+            .bodies
+            .lock()
+            .ok()
+            .and_then(|bodies| bodies.get(&message.id).cloned());
+        let (text, muted) = match loaded {
+            Some(Ok(text)) => (text, false),
+            Some(Err(error)) => (format!("Could not load the message: {error}"), true),
+            None if self.wanted.is_some() => ("Loading…".to_owned(), true),
+            None => (message.preview.clone(), false),
+        };
+        v_flex()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .when(muted, |body| body.text_color(theme::text_muted()))
+            // ponytail: first 1500 lines; a virtual list if real mails need more.
+            .children(
+                text.lines()
+                    .take(1500)
+                    .map(|line| div().min_h(px(20.)).child(line.to_owned())),
+            )
+    }
+
     fn reading_pane(&self) -> impl IntoElement {
         let message = self
             .messages
@@ -585,8 +637,7 @@ impl MailView {
                     ),
             )
             .child(div().h(px(1.)).w_full().bg(theme::border()))
-            // ponytail: only the server's preview; the body comes with the on-demand fetch.
-            .child(div().child(message.preview.clone()))
+            .child(self.body(message))
     }
 }
 
