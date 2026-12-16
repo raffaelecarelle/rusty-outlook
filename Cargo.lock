@@ -4927,6 +4927,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mail-sync"
+version = "0.10.1"
+dependencies = [
+ "graph",
+ "serde_json",
+ "session",
+ "store",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

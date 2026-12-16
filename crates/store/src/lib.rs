@@ -13,6 +13,7 @@ mod folders;
 mod image_files;
 mod images;
 mod keyring_lock;
+mod mail;
 mod meeting_proposals;
 mod messages;
 mod meta;
@@ -41,6 +42,7 @@ pub use calendar_cache::CachedCalendarEvent;
 pub use error::{Error, Result};
 pub use image_files::ImageFileCache;
 pub use keyring_lock::{keyring_lock, try_keyring_lock};
+pub use mail::{MailFolderRecord, MailMessageRecord};
 pub use migrations::latest_version;
 pub use models::{
     ActivityRecord, AgentMeetingRecord, AgentProposalMention, AgentProposalRecord,

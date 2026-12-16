@@ -1,0 +1,355 @@
+//! Keeps the local mail cache (`store`) in step with an Outlook mailbox: the folder list, and
+//! per folder a delta sync whose link is kept in the store.
+
+use graph::{MailFolder, MailMessage, MailPage, OutlookMail};
+use store::{MailFolderRecord, MailMessageRecord, Store};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Mail(#[from] graph::Error),
+    #[error(transparent)]
+    Store(#[from] store::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where mail comes from; [`OutlookMail`] in the app, a fake in tests.
+#[allow(async_fn_in_trait)]
+pub trait MailSource {
+    async fn folders(&self) -> graph::Result<Vec<MailFolder>>;
+    async fn delta(&self, folder: &str) -> graph::Result<MailPage<MailMessage>>;
+    async fn delta_at(&self, link: &str) -> graph::Result<MailPage<MailMessage>>;
+}
+
+impl MailSource for OutlookMail {
+    async fn folders(&self) -> graph::Result<Vec<MailFolder>> {
+        OutlookMail::folders(self).await
+    }
+    async fn delta(&self, folder: &str) -> graph::Result<MailPage<MailMessage>> {
+        OutlookMail::delta(self, folder).await
+    }
+    async fn delta_at(&self, link: &str) -> graph::Result<MailPage<MailMessage>> {
+        OutlookMail::delta_at(self, link).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub upserted: usize,
+    pub removed: usize,
+    /// The folder was read from scratch, not from a saved delta link.
+    pub full: bool,
+}
+
+pub async fn sync_folders(source: &impl MailSource, store: &Store) -> Result<usize> {
+    let folders = source.folders().await?;
+    let records: Vec<MailFolderRecord> = folders
+        .into_iter()
+        .filter(|folder| !folder.is_hidden)
+        .map(|folder| MailFolderRecord {
+            id: folder.id,
+            name: folder.display_name,
+            parent_id: folder.parent_folder_id,
+            unread: folder.unread_item_count,
+            total: folder.total_item_count,
+        })
+        .collect();
+    store.replace_mail_folders(&records)?;
+    Ok(records.len())
+}
+
+/// One delta round of `folder_id`, which must be in the store (see [`sync_folders`]).
+///
+/// ponytail: the first round of a folder walks the whole folder (a 20k inbox is about 400
+/// pages). Narrow it with a `$filter` on ReceivedDateTime once the REST API is checked to allow
+/// that together with `Prefer: odata.track-changes`.
+pub async fn sync_folder(
+    source: &impl MailSource,
+    store: &Store,
+    folder_id: &str,
+) -> Result<SyncReport> {
+    if let Some(link) = store.mail_delta_link(folder_id)? {
+        match run(source, store, folder_id, source.delta_at(&link).await).await {
+            // The saved link was refused (expired or unknown to the server): start over.
+            // Other failures (network, auth) keep the link and the cache.
+            Err(Error::Mail(graph::Error::Session(session::Error::Api { status, .. })))
+                if (400..500).contains(&status) && status != 401 && status != 429 =>
+            {
+                store.reset_mail_folder(folder_id)?;
+            }
+            other => return other,
+        }
+    }
+    run(source, store, folder_id, source.delta(folder_id).await).await
+}
+
+async fn run(
+    source: &impl MailSource,
+    store: &Store,
+    folder_id: &str,
+    first: graph::Result<MailPage<MailMessage>>,
+) -> Result<SyncReport> {
+    let full = store.mail_delta_link(folder_id)?.is_none();
+    let mut report = SyncReport {
+        full,
+        ..SyncReport::default()
+    };
+    let mut page = first?;
+    loop {
+        let (upserts, removed) = split(folder_id, std::mem::take(&mut page.items));
+        store.apply_mail_changes(&upserts, &removed)?;
+        report.upserted += upserts.len();
+        report.removed += removed.len();
+        if let Some(next) = page.next_link.take() {
+            page = source.delta_at(&next).await?;
+        } else {
+            // The link is saved only after the last page, so a half-read round repeats.
+            if let Some(link) = page.delta_link.take() {
+                store.set_mail_delta_link(folder_id, Some(&link))?;
+            }
+            return Ok(report);
+        }
+    }
+}
+
+fn split(folder_id: &str, items: Vec<MailMessage>) -> (Vec<MailMessageRecord>, Vec<String>) {
+    let mut upserts = Vec::new();
+    let mut removed = Vec::new();
+    for message in items {
+        if message.is_removed() {
+            removed.push(message.id);
+        } else {
+            upserts.push(record(folder_id, message));
+        }
+    }
+    (upserts, removed)
+}
+
+fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
+    let to: Vec<String> = message
+        .to_recipients
+        .iter()
+        .filter_map(|recipient| recipient.email_address.address.clone())
+        .collect();
+    let (from_name, from_address) = message
+        .from
+        .map(|from| (from.email_address.name, from.email_address.address))
+        .unwrap_or_default();
+    MailMessageRecord {
+        id: message.id,
+        folder_id: folder_id.to_owned(),
+        subject: message.subject.unwrap_or_default(),
+        preview: message.body_preview.unwrap_or_default(),
+        from_name,
+        from_address,
+        to_addresses: to.join(", "),
+        received_at: message
+            .received_date_time
+            .map_or(0, |time| time.timestamp()),
+        is_read: message.is_read.unwrap_or(false),
+        has_attachments: message.has_attachments.unwrap_or(false),
+        importance: message.importance,
+        conversation_id: message.conversation_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn message(id: &str, read: bool, at: &str) -> Value {
+        json!({"Id": id, "Subject": format!("s {id}"), "IsRead": read, "ReceivedDateTime": at,
+               "From": {"EmailAddress": {"Name": "Ann", "Address": "ann@example.test"}},
+               "ToRecipients": [{"EmailAddress": {"Address": "me@example.test"}}]})
+    }
+
+    fn page(items: Vec<Value>, next: Option<&str>, delta: Option<&str>) -> MailPage<MailMessage> {
+        MailPage {
+            items: items
+                .into_iter()
+                .map(|item| serde_json::from_value(item).unwrap())
+                .collect(),
+            next_link: next.map(str::to_owned),
+            delta_link: delta.map(str::to_owned),
+        }
+    }
+
+    /// Answers by link; `delta(folder)` is the link "start".
+    #[derive(Default)]
+    struct Fake {
+        pages: Mutex<HashMap<String, Vec<graph::Result<MailPage<MailMessage>>>>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn on(&self, link: &str, answer: graph::Result<MailPage<MailMessage>>) {
+            self.pages
+                .lock()
+                .unwrap()
+                .entry(link.into())
+                .or_default()
+                .push(answer);
+        }
+        fn answer(&self, link: &str) -> graph::Result<MailPage<MailMessage>> {
+            self.asked.lock().unwrap().push(link.into());
+            self.pages.lock().unwrap().get_mut(link).unwrap().remove(0)
+        }
+    }
+
+    impl MailSource for Fake {
+        async fn folders(&self) -> graph::Result<Vec<MailFolder>> {
+            Ok(serde_json::from_value(json!([
+                {"Id": "inbox", "DisplayName": "Inbox", "UnreadItemCount": 1, "TotalItemCount": 2},
+                {"Id": "h", "DisplayName": "Hidden", "IsHidden": true}
+            ]))
+            .unwrap())
+        }
+        async fn delta(&self, _: &str) -> graph::Result<MailPage<MailMessage>> {
+            self.answer("start")
+        }
+        async fn delta_at(&self, link: &str) -> graph::Result<MailPage<MailMessage>> {
+            self.answer(link)
+        }
+    }
+
+    fn api_error(status: u16) -> graph::Error {
+        graph::Error::Session(session::Error::api(status, "u", json!("x")))
+    }
+
+    async fn store_with_inbox(source: &Fake) -> Store {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(sync_folders(source, &store).await.unwrap(), 1);
+        store
+    }
+
+    #[tokio::test]
+    async fn first_round_walks_all_pages_then_rounds_apply_changes() {
+        let fake = Fake::default();
+        let store = store_with_inbox(&fake).await;
+        fake.on(
+            "start",
+            Ok(page(
+                vec![message("a", false, "2026-12-01T10:00:00Z")],
+                Some("p2"),
+                None,
+            )),
+        );
+        fake.on(
+            "p2",
+            Ok(page(
+                vec![message("b", true, "2026-12-02T10:00:00Z")],
+                None,
+                Some("d1"),
+            )),
+        );
+        let report = sync_folder(&fake, &store, "inbox").await.unwrap();
+        assert_eq!(
+            report,
+            SyncReport {
+                upserted: 2,
+                removed: 0,
+                full: true
+            }
+        );
+        assert_eq!(
+            store.mail_delta_link("inbox").unwrap().as_deref(),
+            Some("d1")
+        );
+        let list = store.mail_messages("inbox", 10).unwrap();
+        assert_eq!(list[0].id, "b");
+        assert_eq!(list[1].from_address.as_deref(), Some("ann@example.test"));
+        assert_eq!(list[1].to_addresses, "me@example.test");
+
+        // Next round: "a" read, "b" deleted.
+        fake.on(
+            "d1",
+            Ok(page(
+                vec![
+                    message("a", true, "2026-12-01T10:00:00Z"),
+                    json!({"id": "b", "reason": "deleted"}),
+                ],
+                None,
+                Some("d2"),
+            )),
+        );
+        let report = sync_folder(&fake, &store, "inbox").await.unwrap();
+        assert_eq!(
+            report,
+            SyncReport {
+                upserted: 1,
+                removed: 1,
+                full: false
+            }
+        );
+        let list = store.mail_messages("inbox", 10).unwrap();
+        assert_eq!((list.len(), list[0].is_read), (1, true));
+        assert_eq!(
+            store.mail_delta_link("inbox").unwrap().as_deref(),
+            Some("d2")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_half_read_round_keeps_the_old_link() {
+        let fake = Fake::default();
+        let store = store_with_inbox(&fake).await;
+        store.set_mail_delta_link("inbox", Some("d1")).unwrap();
+        fake.on(
+            "d1",
+            Ok(page(
+                vec![message("a", false, "2026-12-01T10:00:00Z")],
+                Some("p2"),
+                None,
+            )),
+        );
+        fake.on("p2", Err(api_error(503)));
+        assert!(sync_folder(&fake, &store, "inbox").await.is_err());
+        assert_eq!(
+            store.mail_delta_link("inbox").unwrap().as_deref(),
+            Some("d1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_link_restarts_from_scratch_but_a_network_error_does_not() {
+        let fake = Fake::default();
+        let store = store_with_inbox(&fake).await;
+        store.set_mail_delta_link("inbox", Some("old")).unwrap();
+        store
+            .apply_mail_changes(
+                &[MailMessageRecord {
+                    id: "stale".into(),
+                    folder_id: "inbox".into(),
+                    ..Default::default()
+                }],
+                &[],
+            )
+            .unwrap();
+        fake.on("old", Err(api_error(410)));
+        fake.on(
+            "start",
+            Ok(page(
+                vec![message("a", false, "2026-12-01T10:00:00Z")],
+                None,
+                Some("d1"),
+            )),
+        );
+        let report = sync_folder(&fake, &store, "inbox").await.unwrap();
+        assert!(report.full);
+        assert_eq!(store.mail_message_count("inbox").unwrap(), 1);
+
+        fake.on("d1", Err(api_error(503)));
+        assert!(sync_folder(&fake, &store, "inbox").await.is_err());
+        assert_eq!(
+            store.mail_delta_link("inbox").unwrap().as_deref(),
+            Some("d1")
+        );
+        assert_eq!(store.mail_message_count("inbox").unwrap(), 1);
+    }
+}
