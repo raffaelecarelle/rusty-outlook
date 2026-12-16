@@ -10,7 +10,6 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 
 [dependencies]
 agents.workspace = true
-calling.workspace = true
 chatsvc.workspace = true
 chrono.workspace = true
 directories.workspace = true

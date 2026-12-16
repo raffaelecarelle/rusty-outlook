@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use calling::ShareKind;
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -408,14 +407,6 @@ fn geometry_around(target: ScreenRect) -> Option<ShareGeometry> {
             },
         })
     }
-}
-
-pub fn share_geometry(kind: ShareKind, id: u64) -> Option<ShareGeometry> {
-    let target = match kind {
-        ShareKind::Screen => screen_frame(u32::try_from(id).ok()?)?,
-        ShareKind::Window => visible_frame(hwnd(id as NativeHandle))?,
-    };
-    geometry_around(target)
 }
 
 pub fn system_quiet() -> bool {

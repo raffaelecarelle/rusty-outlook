@@ -69,4 +69,6 @@ Servono Rust (edition 2024), clang 21+, mold e le librerie elencate in README. S
 - Fatto: `App::Outlook` reintrodotto in `session` (`SessionConfig::for_outlook()`) e `browser` (`OUTLOOK_APPS`); i tab Outlook non vengono più chiusi. Test di `session` e `browser` verdi, `graph` compila.
 - Build locale senza clang/mold: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test -p session`.
 - Non verificato: `webview` e `app` (servono `libasound2-dev` e il resto delle librerie del README, richiedono sudo). Il codice `cfg(windows)` non è compilato.
-- Da fare: fetta 1 (rimozione `calling`), poi 2-6 del piano.
+- Fetta 1 fatta: `app-base` non dipende più da `calling` (rimossa `share_geometry`, usata solo dall'overlay di `app`); `calling`, `app-call-model`, `app-state`, `app` sono esclusi dal workspace (restano su disco da portare/riscrivere). `cargo check --workspace --tests` verde senza libwebrtc; test di session, browser, graph, store, app-base, webview verdi. Librerie di sistema installate; mold/sccache/clang non servono (linker `cc`).
+- Windows (`windows_impl.rs`) non compilato: `geometry_around` potrebbe diventare codice morto.
+- Da fare: fette 2-6 (probe Outlook, `graph::mail`, store, sync, UI).

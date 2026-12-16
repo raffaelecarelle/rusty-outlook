@@ -1,6 +1,14 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["spikes/*", "vendor"]
+# calling, app-call-model, app-state and app are the Teams UI: replaced by the mail client.
+exclude = [
+    "spikes/*",
+    "vendor",
+    "crates/calling",
+    "crates/app-call-model",
+    "crates/app-state",
+    "crates/app",
+]
 resolver = "2"
 
 [workspace.package]

@@ -5,11 +5,10 @@ use std::sync::atomic::AtomicBool;
 
 use gpui_kit::Window;
 
-use calling::ShareKind;
 
 #[cfg(not(target_os = "linux"))]
 use super::TrayCommand;
-use super::{NativeHandle, ScreenRect, ShareGeometry, WorkArea};
+use super::{NativeHandle, ScreenRect, WorkArea};
 use crate::notify::badge::Badge;
 
 pub fn native_handle(_window: &Window) -> Option<NativeHandle> {
@@ -69,10 +68,6 @@ pub fn window_minimized(_handle: NativeHandle) -> bool {
 }
 
 pub fn window_rect(_handle: NativeHandle) -> Option<ScreenRect> {
-    None
-}
-
-pub fn share_geometry(_kind: ShareKind, _id: u64) -> Option<ShareGeometry> {
     None
 }
 
