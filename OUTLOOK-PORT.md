@@ -71,4 +71,5 @@ Servono Rust (edition 2024), clang 21+, mold e le librerie elencate in README. S
 - Non verificato: `webview` e `app` (servono `libasound2-dev` e il resto delle librerie del README, richiedono sudo). Il codice `cfg(windows)` non è compilato.
 - Fetta 1 fatta: `app-base` non dipende più da `calling` (rimossa `share_geometry`, usata solo dall'overlay di `app`); `calling`, `app-call-model`, `app-state`, `app` sono esclusi dal workspace (restano su disco da portare/riscrivere). `cargo check --workspace --tests` verde senza libwebrtc; test di session, browser, graph, store, app-base, webview verdi. Librerie di sistema installate; mold/sccache/clang non servono (linker `cc`).
 - Windows (`windows_impl.rs`) non compilato: `geometry_around` potrebbe diventare codice morto.
-- Da fare: fette 2-6 (probe Outlook, `graph::mail`, store, sync, UI).
+- Fetta 3 fatta: `crates/graph/src/mail.rs` (cartelle, pagina messaggi, delta, messaggio con body, flag letto, invio). 4 test su JSON sintetici, `graph` 65 test verdi. Mai provato contro un account reale: scope `Mail.ReadWrite`/`Mail.Send` da verificare (sezione 4.1).
+- Da fare: fetta 2 (probe `teams-probe` con tab Outlook, richiede account di test), poi store, sync, UI.

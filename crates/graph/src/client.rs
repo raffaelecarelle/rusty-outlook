@@ -257,7 +257,11 @@ impl Graph {
             .body)
     }
 
-    async fn get_page<T: DeserializeOwned>(&self, url: &str, scope: Scope) -> Result<Page<T>> {
+    pub(crate) async fn get_page<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        scope: Scope,
+    ) -> Result<Page<T>> {
         let body = self.get(url, &scope).await?;
         Page::parse(body, scope)
     }
