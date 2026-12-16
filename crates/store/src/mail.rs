@@ -28,6 +28,8 @@ pub struct MailMessageRecord {
     pub received_at: i64,
     pub is_read: bool,
     pub has_attachments: bool,
+    /// Flagged for follow-up (a completed flag counts as not flagged).
+    pub is_flagged: bool,
     pub importance: Option<String>,
     pub conversation_id: Option<String>,
 }
@@ -139,11 +141,12 @@ impl Store {
             let mut upsert = transaction.prepare_cached(
                 "INSERT INTO mail_messages (id, folder_id, subject, preview, from_name, from_address,
                                             to_addresses, received_at, is_read, has_attachments,
-                                            importance, conversation_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                            importance, conversation_id, is_flagged)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET folder_id = ?2, subject = ?3, preview = ?4,
                      from_name = ?5, from_address = ?6, to_addresses = ?7, received_at = ?8,
-                     is_read = ?9, has_attachments = ?10, importance = ?11, conversation_id = ?12",
+                     is_read = ?9, has_attachments = ?10, importance = ?11, conversation_id = ?12,
+                     is_flagged = ?13",
             )?;
             for message in upserts {
                 upsert.execute(params![
@@ -158,7 +161,8 @@ impl Store {
                     message.is_read,
                     message.has_attachments,
                     message.importance,
-                    message.conversation_id
+                    message.conversation_id,
+                    message.is_flagged
                 ])?;
             }
             let mut delete =
@@ -188,6 +192,16 @@ impl Store {
         }
         transaction.commit()?;
         Ok(changed)
+    }
+
+    /// Sets the flag of a cached message. False when the message is unknown or already in that
+    /// state.
+    pub fn set_mail_flag(&self, id: &str, flagged: bool) -> Result<bool> {
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "UPDATE mail_messages SET is_flagged = ?2 WHERE id = ?1 AND is_flagged <> ?2",
+            params![id, flagged],
+        )? > 0)
     }
 
     /// Drops a message from the cache, taking it off its folder's unread count. False when it
@@ -233,7 +247,8 @@ impl Store {
     ) -> Result<Vec<MailMessageRecord>> {
         let mut sql = String::from(
             "SELECT id, folder_id, subject, preview, from_name, from_address, to_addresses,
-                    received_at, is_read, has_attachments, importance, conversation_id
+                    received_at, is_read, has_attachments, importance, conversation_id,
+                    is_flagged
              FROM mail_messages WHERE folder_id = ?1",
         );
         let mut values = vec![
@@ -270,6 +285,7 @@ impl Store {
                     has_attachments: row.get(9)?,
                     importance: row.get(10)?,
                     conversation_id: row.get(11)?,
+                    is_flagged: row.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -423,5 +439,26 @@ mod tests {
         assert_eq!(store.mail_folders().unwrap()[0].unread, 0);
         assert!(!store.remove_mail("u").unwrap());
         assert_eq!(store.mail_message_count("a").unwrap(), 0);
+    }
+
+    #[test]
+    fn the_flag_is_kept_changed_and_reported_once() {
+        let store = Store::open_in_memory().unwrap();
+        store.replace_mail_folders(&[folder("inbox")]).unwrap();
+        let message = MailMessageRecord {
+            id: "m1".into(),
+            folder_id: "inbox".into(),
+            is_flagged: true,
+            ..Default::default()
+        };
+        store.apply_mail_changes(&[message.clone()], &[]).unwrap();
+        assert!(store.mail_messages("inbox", 10).unwrap()[0].is_flagged);
+        assert!(store.set_mail_flag("m1", false).unwrap());
+        assert!(!store.set_mail_flag("m1", false).unwrap());
+        assert!(!store.set_mail_flag("nope", true).unwrap());
+        assert!(!store.mail_messages("inbox", 10).unwrap()[0].is_flagged);
+        // A later delta page with the flag set again overwrites the cache.
+        store.apply_mail_changes(&[message], &[]).unwrap();
+        assert!(store.mail_messages("inbox", 10).unwrap()[0].is_flagged);
     }
 }

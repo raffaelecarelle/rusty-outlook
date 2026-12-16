@@ -45,6 +45,8 @@ pub enum Request {
     Body(String),
     /// Write the read flag to the server. The cache is already updated; a failure undoes it.
     Read(String, bool),
+    /// Write the flag to the server. The cache is already updated; a failure undoes it.
+    Flag(String, bool),
     /// Send a new message; the answer lands in the `Outbox`.
     Send(NewMail),
     /// Move the message; the cache drops it once the server has.
@@ -149,14 +151,15 @@ async fn serve(
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
         let (mut wanted_folder, mut wanted_body) = (None, None);
-        let (mut reads, mut moves, mut sends, mut saves) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut reads, mut flags, mut moves, mut sends, mut saves) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Read(id, read) => reads.push((id, read)),
+                Request::Flag(id, flagged) => flags.push((id, flagged)),
                 Request::Move(id, target) => moves.push((id, target)),
                 Request::Send(draft) => sends.push(draft),
                 Request::Save(id, file) => saves.push((id, file)),
@@ -166,6 +169,12 @@ async fn serve(
             if let Err(error) = mail.mark_read(&id, read).await {
                 let _ = store.set_mail_read(&id, !read);
                 say(status, format!("Could not change the read flag: {error}"));
+            }
+        }
+        for (id, flagged) in flags {
+            if let Err(error) = mail.set_flag(&id, flagged).await {
+                let _ = store.set_mail_flag(&id, !flagged);
+                say(status, format!("Could not change the flag: {error}"));
             }
         }
         for draft in sends {

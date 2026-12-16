@@ -146,6 +146,7 @@ fn split(folder_id: &str, items: Vec<MailMessage>) -> (Vec<MailMessageRecord>, V
 }
 
 fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
+    let flagged = message.is_flagged();
     let to: Vec<String> = message
         .to_recipients
         .iter()
@@ -174,6 +175,7 @@ fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
             .map_or(0, |time| time.timestamp()),
         is_read: message.is_read.unwrap_or(false),
         has_attachments: message.has_attachments.unwrap_or(false),
+        is_flagged: flagged,
         importance: message.importance,
         conversation_id: message.conversation_id,
     }

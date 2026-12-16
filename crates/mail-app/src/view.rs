@@ -591,6 +591,17 @@ impl MailView {
         }
     }
 
+    /// Flags or unflags a message: the cache now, the server next; a failure undoes the cache.
+    fn set_flag(&mut self, id: String, flagged: bool, cx: &mut Context<Self>) {
+        if self.store.set_mail_flag(&id, flagged).unwrap_or(false) {
+            if let Some(wanted) = &self.wanted {
+                let _ = wanted.send(Request::Flag(id, flagged));
+            }
+            self.load();
+            cx.notify();
+        }
+    }
+
     /// Delete and Archive: a move on the server, then the cache drops the message. In demo
     /// mode there is no server, so the cache drops it at once.
     fn move_selected(&mut self, target: Target, cx: &mut Context<Self>) {
@@ -712,8 +723,8 @@ impl MailView {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // ponytail: Flag is drawn but inert. Reply and Forward send a new message with "Re:"/"Fw:"
-        // in the subject; they set no thread headers (the server's /reply and /forward would).
+        // ponytail: Reply and Forward send a new message with "Re:"/"Fw:" in the subject; they set
+        // no thread headers (the server's /reply and /forward would).
         let command = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(id)
@@ -731,14 +742,26 @@ impl MailView {
             .messages
             .iter()
             .find(|message| Some(&message.id) == self.selected.as_ref())
-            .map(|message| (message.id.clone(), message.is_read));
+            .map(|message| (message.id.clone(), message.is_read, message.is_flagged));
         let (read_icon, read_label) = match selected {
-            Some((_, true)) => (IconName::Mail, "Mark as unread"),
+            Some((_, true, _)) => (IconName::Mail, "Mark as unread"),
             _ => (IconName::MailOpen, "Mark as read"),
         };
+        let flag_label = match selected {
+            Some((_, _, true)) => "Unflag",
+            _ => "Flag",
+        };
+        let flag = command("cmd-flag", IconName::Flag, flag_label).on_click(cx.listener({
+            let selected = selected.clone();
+            move |this, _, _, cx| {
+                if let Some((id, _, flagged)) = &selected {
+                    this.set_flag(id.clone(), !flagged, cx);
+                }
+            }
+        }));
         let toggle = command("cmd-read", read_icon, read_label).on_click(cx.listener(
             move |this, _, _, cx| {
-                if let Some((id, read)) = &selected {
+                if let Some((id, read, _)) = &selected {
                     this.set_read(id.clone(), !read, cx);
                 }
             },
@@ -794,7 +817,7 @@ impl MailView {
                 )),
             )
             .child(toggle)
-            .child(command("cmd-flag", IconName::Flag, "Flag"))
+            .child(flag)
     }
 
     fn folder_row(
@@ -975,6 +998,9 @@ impl MailView {
                                     .when(unread, |name| name.font_weight(FontWeight::BOLD))
                                     .child(sender),
                             )
+                            .when(message.is_flagged, |line| {
+                                line.child(ic(IconName::Flag, 13., theme::red()))
+                            })
                             .when(message.has_attachments, |line| {
                                 line.child(ic(IconName::Paperclip, 13., theme::text_muted()))
                             })
@@ -1734,5 +1760,45 @@ mod tests {
             }
             _ => panic!("expected a Send request"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn flagging_updates_the_cache_and_asks_the_server(cx: &mut TestAppContext) {
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        let flagged = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.messages.iter().filter(|m| m.is_flagged).count()
+            })
+        };
+        let before = flagged(cx);
+        view.update(cx, |view, cx| view.set_flag("demo-1".into(), true, cx));
+        assert_eq!(flagged(cx), before + 1);
+        match requests.try_recv() {
+            Ok(Request::Flag(id, on)) => assert_eq!((id.as_str(), on), ("demo-1", true)),
+            _ => panic!("expected a Flag request"),
+        }
+        // Same state again: nothing to do, nothing asked.
+        view.update(cx, |view, cx| view.set_flag("demo-1".into(), true, cx));
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| view.set_flag("demo-1".into(), false, cx));
+        assert_eq!(flagged(cx), before);
     }
 }

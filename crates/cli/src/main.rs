@@ -293,6 +293,11 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 let now = mail.message(&message.id).await?.is_read;
                 println!("mark_read({read}) -> server says {now:?}");
             }
+            for flagged in [true, false] {
+                mail.set_flag(&message.id, flagged).await?;
+                let now = mail.message(&message.id).await?.is_flagged();
+                println!("set_flag({flagged}) -> server says {now}");
+            }
             println!(
                 "test message left in the inbox, subject starts with 'rusty-outlook selftest'"
             );

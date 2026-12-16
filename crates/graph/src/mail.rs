@@ -66,6 +66,14 @@ pub struct MailBody {
     pub content: String,
 }
 
+/// Follow-up flag of a message: `NotFlagged`, `Flagged` or `Complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MailFlag {
+    #[serde(default)]
+    pub flag_status: String,
+}
+
 /// A message as listed or opened. In a delta round a deleted message carries little more than
 /// its id, so every other field is optional.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,6 +102,8 @@ pub struct MailMessage {
     #[serde(default)]
     pub parent_folder_id: Option<String>,
     #[serde(default)]
+    pub flag: Option<MailFlag>,
+    #[serde(default)]
     pub body: Option<MailBody>,
     /// Delta deletion marker, Graph style. Unverified for the REST API, see the module note.
     #[serde(default, rename = "@removed")]
@@ -104,6 +114,12 @@ pub struct MailMessage {
 }
 
 impl MailMessage {
+    pub fn is_flagged(&self) -> bool {
+        self.flag
+            .as_ref()
+            .is_some_and(|flag| flag.flag_status == "Flagged")
+    }
+
     pub fn is_removed(&self) -> bool {
         self.removed.is_some() || self.reason.is_some()
     }
@@ -443,6 +459,20 @@ impl OutlookMail {
         Ok(())
     }
 
+    /// Flags a message for follow-up, or clears the flag.
+    pub async fn set_flag(&self, id: &str, flagged: bool) -> Result<()> {
+        let status = if flagged { "Flagged" } else { "NotFlagged" };
+        self.session
+            .request(
+                Method::Patch,
+                &message_url(id),
+                &Scope::new(RESOURCE, READ_SCOPE),
+                Some(json!({ "Flag": { "FlagStatus": status } })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Verified: the mail arrives (`SaveToSentItems` false keeps it out of Sent Items).
     pub async fn send(&self, mail: &NewMail) -> Result<()> {
         self.session
@@ -485,6 +515,7 @@ mod tests {
                  "ToRecipients": [{"EmailAddress": {"Address": "me@example.test"}}],
                  "ReceivedDateTime": "2026-12-16T09:30:00Z", "IsRead": false,
                  "HasAttachments": true, "Importance": "Normal",
+                 "Flag": {"FlagStatus": "Flagged"},
                  "Body": {"ContentType": "HTML", "Content": "<p>Hi</p>"}},
                 {"id": "m2", "reason": "deleted"}
             ],
@@ -498,6 +529,7 @@ mod tests {
         );
         assert_eq!(first.is_read, Some(false));
         assert_eq!(first.body.as_ref().unwrap().content_type, "HTML");
+        assert!(first.is_flagged() && !page.items[1].is_flagged());
         assert!(!first.is_removed());
         assert!(page.items[1].is_removed());
         assert_eq!(page.items[1].id, "m2");

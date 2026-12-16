@@ -165,6 +165,10 @@ const MIGRATIONS: &[Migration] = &[
         script: include_str!("migrations/0039_mail.sql"),
         after: None,
     },
+    Migration {
+        script: include_str!("migrations/0040_mail_flag.sql"),
+        after: None,
+    },
 ];
 
 pub fn latest_version() -> i64 {

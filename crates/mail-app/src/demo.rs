@@ -51,6 +51,7 @@ pub fn fill(store: &Store, bodies: &Bodies) {
                 received_at: base - index as i64 * 5400,
                 is_read: index % 3 != 0,
                 has_attachments: index % 5 == 0,
+                is_flagged: index % 7 == 2,
                 importance: None,
                 conversation_id: None,
             }
