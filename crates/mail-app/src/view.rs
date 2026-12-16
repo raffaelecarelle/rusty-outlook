@@ -7,6 +7,7 @@ use std::sync::Arc;
 use app_base::theme;
 use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,6 +47,10 @@ pub struct MailView {
     status: Status,
     bodies: Bodies,
     seen_bodies: usize,
+    search: Entity<InputState>,
+    /// What the search box holds: the open folder shows only the messages that match.
+    query: String,
+    _search: Subscription,
 }
 
 impl MailView {
@@ -54,7 +59,11 @@ impl MailView {
         wanted: Option<UnboundedSender<Request>>,
         status: Status,
         bodies: Bodies,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search this folder"));
+        let subscription = cx.subscribe_in(&search, window, Self::on_search);
         let mut view = MailView {
             store,
             folders: Vec::new(),
@@ -66,9 +75,26 @@ impl MailView {
             status,
             bodies,
             seen_bodies: 0,
+            search,
+            query: String::new(),
+            _search: subscription,
         };
         view.load();
         view
+    }
+
+    fn on_search(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let InputEvent::Change = event {
+            self.query = input.read(cx).value().to_string();
+            self.load();
+            cx.notify();
+        }
     }
 
     /// Reads the cache again; keeps the open folder and message when they still exist.
@@ -85,7 +111,7 @@ impl MailView {
         self.messages = self
             .folder
             .as_deref()
-            .and_then(|id| self.store.mail_messages(id, LIST_LIMIT).ok())
+            .and_then(|id| self.store.search_mail(id, &self.query, LIST_LIMIT).ok())
             .unwrap_or_default();
         if !self
             .messages
@@ -180,7 +206,12 @@ impl MailView {
             .text_size(px(13.))
             .text_color(theme::text_muted())
             .child(ic(IconName::Search, 14., theme::text_muted()))
-            .child("Search");
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.search).appearance(false).bordered(false)),
+            );
         div()
             .relative()
             .flex_none()
@@ -554,7 +585,11 @@ impl MailView {
                             .flex_1()
                             .text_size(px(12.))
                             .text_color(theme::text_muted())
-                            .child(self.status.lock().map(|s| s.clone()).unwrap_or_default()),
+                            .child(if self.query.trim().is_empty() {
+                                self.status.lock().map(|s| s.clone()).unwrap_or_default()
+                            } else {
+                                format!("{} found", self.messages.len())
+                            }),
                     )
                     .child(self.pill("pill-all", "All", false, cx))
                     .child(self.pill("pill-unread", "Unread", true, cx)),
@@ -789,4 +824,39 @@ fn long_date(seconds: i64) -> String {
     local(seconds)
         .map(|time| time.format("%d/%m/%Y %H:%M").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use gpui_kit::TestAppContext;
+    use store::Store;
+
+    use super::MailView;
+
+    #[gpui_kit::test]
+    fn typing_in_the_search_box_filters_the_open_folder(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(store, None, Arc::default(), bodies, window, cx)
+        });
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.messages.len())
+        };
+        assert_eq!(shown(cx), 24);
+
+        cx.update(|window, cx| {
+            let input = view.read(cx).search.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.simulate_input("invoice bob");
+        assert_eq!(shown(cx), 2);
+        cx.simulate_input(" nothing like this");
+        assert_eq!(shown(cx), 0);
+    }
 }

@@ -19,3 +19,6 @@ scraper.workspace = true
 session.workspace = true
 store.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

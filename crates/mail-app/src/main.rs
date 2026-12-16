@@ -78,8 +78,8 @@ fn main() {
             }
             cx.set_quit_mode(QuitMode::Explicit);
             let options = window_options(cx);
-            let (_, view) = gpui_kit::open_window(options, cx, move |_, cx| {
-                cx.new(|_| MailView::new(store, wanted, status, bodies))
+            let (_, view) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| MailView::new(store, wanted, status, bodies, window, cx))
             })
             .expect("failed to open the window");
             // The sync thread writes the cache; read it again now and then.

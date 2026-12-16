@@ -1,6 +1,7 @@
 //! Outlook mail cache: folders with their delta links, and message list lines.
 
-use rusqlite::params;
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter};
 
 use crate::error::Result;
 use crate::store::Store;
@@ -191,15 +192,45 @@ impl Store {
 
     /// Newest first.
     pub fn mail_messages(&self, folder_id: &str, limit: usize) -> Result<Vec<MailMessageRecord>> {
-        let connection = self.read()?;
-        let mut statement = connection.prepare_cached(
+        self.search_mail(folder_id, "", limit)
+    }
+
+    /// Newest first. Every word of `query` must appear, in any case, in the subject, the
+    /// preview or the sender; an empty query lists the folder.
+    // ponytail: a LIKE scan of one folder, SQLite folds case for ASCII only. Move to an FTS5
+    // table if folders of 100k+ messages make it slow.
+    pub fn search_mail(
+        &self,
+        folder_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MailMessageRecord>> {
+        let mut sql = String::from(
             "SELECT id, folder_id, subject, preview, from_name, from_address, to_addresses,
                     received_at, is_read, has_attachments, importance, conversation_id
-             FROM mail_messages WHERE folder_id = ?1
-             ORDER BY received_at DESC, id LIMIT ?2",
-        )?;
+             FROM mail_messages WHERE folder_id = ?1",
+        );
+        let mut values = vec![
+            Value::Text(folder_id.to_owned()),
+            Value::Integer(limit as i64),
+        ];
+        for word in query.split_whitespace() {
+            let pattern = word
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            values.push(Value::Text(format!("%{pattern}%")));
+            let n = values.len();
+            sql.push_str(&format!(
+                " AND (subject LIKE ?{n} ESCAPE '\\' OR preview LIKE ?{n} ESCAPE '\\'
+                      OR from_name LIKE ?{n} ESCAPE '\\' OR from_address LIKE ?{n} ESCAPE '\\')"
+            ));
+        }
+        sql.push_str(" ORDER BY received_at DESC, id LIMIT ?2");
+        let connection = self.read()?;
+        let mut statement = connection.prepare(&sql)?;
         Ok(statement
-            .query_map(params![folder_id, limit as i64], |row| {
+            .query_map(params_from_iter(values), |row| {
                 Ok(MailMessageRecord {
                     id: row.get(0)?,
                     folder_id: row.get(1)?,
@@ -313,5 +344,38 @@ mod tests {
         assert!(store.set_mail_read("m", false).unwrap());
         assert_eq!(unread(&store), 1);
         assert!(!store.set_mail_read("missing", true).unwrap());
+    }
+
+    #[test]
+    fn search_needs_every_word_and_treats_wildcards_literally() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .replace_mail_folders(&[folder("a"), folder("b")])
+            .unwrap();
+        let mut invoice = message("1", "a", 3);
+        invoice.subject = "Invoice 100%".into();
+        invoice.from_name = Some("Ann Example".into());
+        let mut other = message("2", "a", 2);
+        other.subject = "Invoice 1000".into();
+        let mut elsewhere = message("3", "b", 1);
+        elsewhere.subject = "Invoice 100%".into();
+        store
+            .apply_mail_changes(&[invoice, other, elsewhere], &[])
+            .unwrap();
+        let ids = |query: &str| -> Vec<String> {
+            store
+                .search_mail("a", query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.id)
+                .collect()
+        };
+
+        assert_eq!(ids(""), ["1", "2"]);
+        assert_eq!(ids("invoice"), ["1", "2"]);
+        assert_eq!(ids("INVOICE ann"), ["1"]);
+        assert_eq!(ids("100%"), ["1"]);
+        assert_eq!(ids("_nvoice"), Vec::<String>::new());
+        assert_eq!(ids("zzz"), Vec::<String>::new());
     }
 }
