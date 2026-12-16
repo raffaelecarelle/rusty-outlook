@@ -101,13 +101,20 @@ async fn run(
         store.apply_mail_changes(&upserts, &removed)?;
         report.upserted += upserts.len();
         report.removed += removed.len();
+        let had_items = !upserts.is_empty() || !removed.is_empty();
         if let Some(next) = page.next_link.take() {
             page = source.delta_at(&next).await?;
-        } else {
-            // The link is saved only after the last page, so a half-read round repeats.
-            if let Some(link) = page.delta_link.take() {
+        } else if let Some(link) = page.delta_link.take() {
+            if had_items {
+                // The REST API hands out a delta link with items too (checked live); only an
+                // empty page is the end of the round.
+                page = source.delta_at(&link).await?;
+            } else {
+                // Saved only at the end, so a half-read round repeats from the old link.
                 store.set_mail_delta_link(folder_id, Some(&link))?;
+                return Ok(report);
             }
+        } else {
             return Ok(report);
         }
     }
@@ -228,26 +235,24 @@ mod tests {
         store
     }
 
+    const T1: &str = "2026-12-01T10:00:00Z";
+    const T2: &str = "2026-12-02T10:00:00Z";
+
+    // The real REST API (checked live): page one carries a delta link that is a continuation,
+    // later pages carry next links, and only an empty page ends the round.
     #[tokio::test]
-    async fn first_round_walks_all_pages_then_rounds_apply_changes() {
+    async fn a_round_ends_at_the_empty_page_and_later_rounds_apply_changes() {
         let fake = Fake::default();
         let store = store_with_inbox(&fake).await;
         fake.on(
             "start",
-            Ok(page(
-                vec![message("a", false, "2026-12-01T10:00:00Z")],
-                Some("p2"),
-                None,
-            )),
+            Ok(page(vec![message("a", false, T1)], None, Some("c1"))),
         );
         fake.on(
-            "p2",
-            Ok(page(
-                vec![message("b", true, "2026-12-02T10:00:00Z")],
-                None,
-                Some("d1"),
-            )),
+            "c1",
+            Ok(page(vec![message("b", true, T2)], Some("p3"), None)),
         );
+        fake.on("p3", Ok(page(vec![], None, Some("d1"))));
         let report = sync_folder(&fake, &store, "inbox").await.unwrap();
         assert_eq!(
             report,
@@ -266,18 +271,19 @@ mod tests {
         assert_eq!(list[1].from_address.as_deref(), Some("ann@example.test"));
         assert_eq!(list[1].to_addresses, "me@example.test");
 
-        // Next round: "a" read, "b" deleted.
+        // Next round: "a" read, "b" deleted, then the empty page.
         fake.on(
             "d1",
             Ok(page(
                 vec![
-                    message("a", true, "2026-12-01T10:00:00Z"),
+                    message("a", true, T1),
                     json!({"id": "b", "reason": "deleted"}),
                 ],
                 None,
                 Some("d2"),
             )),
         );
+        fake.on("d2", Ok(page(vec![], None, Some("d3"))));
         let report = sync_folder(&fake, &store, "inbox").await.unwrap();
         assert_eq!(
             report,
@@ -291,7 +297,19 @@ mod tests {
         assert_eq!((list.len(), list[0].is_read), (1, true));
         assert_eq!(
             store.mail_delta_link("inbox").unwrap().as_deref(),
-            Some("d2")
+            Some("d3")
+        );
+
+        // A quiet round is one request.
+        fake.on("d3", Ok(page(vec![], None, Some("d4"))));
+        let report = sync_folder(&fake, &store, "inbox").await.unwrap();
+        assert_eq!(
+            report,
+            SyncReport {
+                upserted: 0,
+                removed: 0,
+                full: false
+            }
         );
     }
 
@@ -302,11 +320,7 @@ mod tests {
         store.set_mail_delta_link("inbox", Some("d1")).unwrap();
         fake.on(
             "d1",
-            Ok(page(
-                vec![message("a", false, "2026-12-01T10:00:00Z")],
-                Some("p2"),
-                None,
-            )),
+            Ok(page(vec![message("a", false, T1)], Some("p2"), None)),
         );
         fake.on("p2", Err(api_error(503)));
         assert!(sync_folder(&fake, &store, "inbox").await.is_err());
@@ -334,12 +348,9 @@ mod tests {
         fake.on("old", Err(api_error(410)));
         fake.on(
             "start",
-            Ok(page(
-                vec![message("a", false, "2026-12-01T10:00:00Z")],
-                None,
-                Some("d1"),
-            )),
+            Ok(page(vec![message("a", false, T1)], None, Some("e1"))),
         );
+        fake.on("e1", Ok(page(vec![], None, Some("d1"))));
         let report = sync_folder(&fake, &store, "inbox").await.unwrap();
         assert!(report.full);
         assert_eq!(store.mail_message_count("inbox").unwrap(), 1);

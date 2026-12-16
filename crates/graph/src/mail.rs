@@ -21,7 +21,8 @@ const RESOURCE: &str = "https://outlook.office.com";
 const API: &str = "https://outlook.office.com/api/v2.0";
 const READ_SCOPE: &str = "Mail.ReadWrite";
 const SEND_SCOPE: &str = "Mail.Send";
-const TRACK_CHANGES: &str = "odata.track-changes";
+/// Delta needs `track-changes`; the page size is `maxpagesize` (`$top` is ignored by delta).
+const PREFER_DELTA: &str = "odata.track-changes, odata.maxpagesize=100";
 const LIST_FIELDS: &str = "Id,Subject,BodyPreview,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,Importance,ConversationId,ParentFolderId,Flag";
 pub const MAIL_PAGE_SIZE: usize = 50;
 
@@ -163,7 +164,7 @@ pub(crate) fn messages_url(folder: &str, top: usize) -> String {
 
 pub(crate) fn delta_url(folder: &str) -> String {
     format!(
-        "{API}/me/mailfolders/{}/messages?$select={LIST_FIELDS}&$top={MAIL_PAGE_SIZE}",
+        "{API}/me/mailfolders/{}/messages?$select={LIST_FIELDS}",
         encode(folder)
     )
 }
@@ -279,14 +280,16 @@ impl OutlookMail {
         self.get_page(next_link, None).await
     }
 
-    /// First delta round of a folder. Follow `next_link` with [`OutlookMail::delta_at`] until
-    /// a page carries `delta_link`; keep that link for the next round.
+    /// First delta round of a folder. The REST API pages oddly (checked live): the first page
+    /// carries a `delta_link` that is really the continuation, later pages carry `next_link`,
+    /// and the round is over only at a page with no items, whose `delta_link` is the one to keep.
+    /// `mail-sync` implements that loop.
     pub async fn delta(&self, folder: &str) -> Result<MailPage<MailMessage>> {
         self.delta_at(&delta_url(folder)).await
     }
 
     pub async fn delta_at(&self, link: &str) -> Result<MailPage<MailMessage>> {
-        self.get_page(link, Some(TRACK_CHANGES)).await
+        self.get_page(link, Some(PREFER_DELTA)).await
     }
 
     /// The message with its body.

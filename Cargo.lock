@@ -1293,6 +1293,7 @@ version = "0.10.1"
 dependencies = [
  "clap",
  "graph",
+ "mail-sync",
  "serde_json",
  "session",
  "store",

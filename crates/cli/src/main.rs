@@ -31,12 +31,23 @@ enum Command {
     MailFolders,
     /// Outlook: send one mail to the mailbox itself, then toggle its read flag. Changes the mailbox.
     MailSelftest,
+    /// Outlook: sync one folder into an in-memory cache twice (full, then delta); counts only.
+    MailSync {
+        /// Part of the folder name, case-insensitive.
+        folder: String,
+        /// Allow folders over 5000 messages (the first round reads them all).
+        #[arg(long)]
+        allow_large: bool,
+    },
     /// Outlook REST GET of a path under /api/v2.0: status and JSON structure only, no values.
     RestGet {
         path: String,
         /// Extra `Prefer` header, e.g. odata.track-changes.
         #[arg(long)]
         prefer: Option<String>,
+        /// Follow the delta or next link this many more times, printing item counts only.
+        #[arg(long, default_value_t = 0)]
+        follow: usize,
     },
     /// Outlook: size of the first inbox page (counts only, no subjects).
     MailInbox,
@@ -68,6 +79,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailInbox
             | Command::RestGet { .. }
             | Command::MailSelftest
+            | Command::MailSync { .. }
     ) {
         let session =
             Session::connect_with(&arguments.endpoint, SessionConfig::for_outlook()).await?;
@@ -81,7 +93,8 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailFolders
         | Command::MailInbox
         | Command::RestGet { .. }
-        | Command::MailSelftest => {
+        | Command::MailSelftest
+        | Command::MailSync { .. } => {
             unreachable!()
         }
         Command::Me => {
@@ -139,11 +152,15 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 println!("{line}");
             }
         }
-        Command::RestGet { path, prefer } => {
+        Command::RestGet {
+            path,
+            prefer,
+            follow,
+        } => {
             let mut request =
                 session::Request::get(format!("https://outlook.office.com/api/v2.0{path}"));
-            if let Some(prefer) = prefer {
-                request.headers.push(("Prefer".to_owned(), prefer));
+            if let Some(prefer) = &prefer {
+                request.headers.push(("Prefer".to_owned(), prefer.clone()));
             }
             let scope = session::Scope::new("https://outlook.office.com", "Mail.ReadWrite");
             let answer = session.send(request, &scope).await?;
@@ -163,6 +180,57 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             }
             for link in ["@odata.nextLink", "@odata.deltaLink"] {
                 println!("{link}: {}", answer.body.get(link).is_some());
+            }
+            let mut body = answer.body;
+            for hop in 1..=follow {
+                let Some(link) = body["@odata.nextLink"]
+                    .as_str()
+                    .or_else(|| body["@odata.deltaLink"].as_str())
+                    .map(str::to_owned)
+                else {
+                    break;
+                };
+                let mut request = session::Request::get(link);
+                if let Some(prefer) = &prefer {
+                    request.headers.push(("Prefer".to_owned(), prefer.clone()));
+                }
+                body = session.send(request, &scope).await?.body;
+                println!(
+                    "hop {hop}: items {}, next {}, delta {}",
+                    body["value"].as_array().map_or(0, Vec::len),
+                    body.get("@odata.nextLink").is_some(),
+                    body.get("@odata.deltaLink").is_some()
+                );
+            }
+        }
+        Command::MailSync {
+            folder,
+            allow_large,
+        } => {
+            let mail = graph::OutlookMail::new(session);
+            let store = store::Store::open_in_memory()?;
+            println!("folders: {}", mail_sync::sync_folders(&mail, &store).await?);
+            let wanted = folder.to_lowercase();
+            let target = store
+                .mail_folders()?
+                .into_iter()
+                .find(|f| f.name.to_lowercase().contains(&wanted))
+                .ok_or("no folder with that name")?;
+            println!(
+                "syncing '{}': server says {} messages",
+                target.name, target.total
+            );
+            if target.total > 5000 && !allow_large {
+                return Err("folder is large, pass --allow-large".into());
+            }
+            for round in 1..=2 {
+                let started = Instant::now();
+                let report = mail_sync::sync_folder(&mail, &store, &target.id).await?;
+                println!(
+                    "round {round}: {report:?} in {} ms, cached {}",
+                    started.elapsed().as_millis(),
+                    store.mail_message_count(&target.id)?
+                );
             }
         }
         Command::MailSelftest => {
