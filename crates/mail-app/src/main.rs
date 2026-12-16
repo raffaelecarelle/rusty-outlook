@@ -90,7 +90,7 @@ fn main() {
                         .timer(Duration::from_millis(500))
                         .await;
                     if view
-                        .update(cx, |view, cx| view.tick(tick % 4 == 3, cx))
+                        .update(cx, |view, cx| view.tick(tick % 2 == 1, cx))
                         .is_err()
                     {
                         break;

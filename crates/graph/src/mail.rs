@@ -173,6 +173,10 @@ pub(crate) fn message_url(id: &str) -> String {
     format!("{API}/me/messages/{}", encode(id))
 }
 
+pub(crate) fn move_url(id: &str) -> String {
+    format!("{}/move", message_url(id))
+}
+
 pub(crate) fn send_url() -> String {
     format!("{API}/me/sendmail")
 }
@@ -320,6 +324,22 @@ impl OutlookMail {
         Ok(serde_json::from_value(answer.body)?)
     }
 
+    /// Moves a message to a folder given by id or well-known name (`DeletedItems`, `Archive`).
+    /// The moved message gets a new id; the delta round of the target folder brings it in.
+    pub async fn move_to(&self, id: &str, destination: &str) -> Result<()> {
+        let url = move_url(id);
+        ensure_outlook_url(&url)?;
+        self.session
+            .request(
+                Method::Post,
+                &url,
+                &Scope::new(RESOURCE, READ_SCOPE),
+                Some(json!({ "DestinationId": destination })),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn mark_read(&self, id: &str, read: bool) -> Result<()> {
         self.session
             .request(
@@ -400,6 +420,7 @@ mod tests {
         assert!(messages_url("AAMk/=x", 10).contains("/mailfolders/AAMk%2F%3Dx/messages?"));
         assert!(delta_url("inbox").contains("/mailfolders/inbox/messages?"));
         assert_eq!(message_url("a b"), format!("{API}/me/messages/a%20b"));
+        assert_eq!(move_url("a b"), format!("{API}/me/messages/a%20b/move"));
         ensure_outlook_url(&folders_url()).unwrap();
     }
 

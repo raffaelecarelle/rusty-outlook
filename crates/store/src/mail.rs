@@ -1,7 +1,7 @@
 //! Outlook mail cache: folders with their delta links, and message list lines.
 
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter};
+use rusqlite::{OptionalExtension as _, params, params_from_iter};
 
 use crate::error::Result;
 use crate::store::Store;
@@ -188,6 +188,32 @@ impl Store {
         }
         transaction.commit()?;
         Ok(changed)
+    }
+
+    /// Drops a message from the cache, taking it off its folder's unread count. False when it
+    /// is not cached.
+    pub fn remove_mail(&self, id: &str) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let row: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT folder_id, is_read FROM mail_messages WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((folder, read)) = row else {
+            return Ok(false);
+        };
+        transaction.execute("DELETE FROM mail_messages WHERE id = ?1", [id])?;
+        if !read {
+            transaction.execute(
+                "UPDATE mail_folders SET unread = MAX(0, unread - 1) WHERE id = ?1",
+                [folder],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// Newest first.
@@ -377,5 +403,25 @@ mod tests {
         assert_eq!(ids("100%"), ["1"]);
         assert_eq!(ids("_nvoice"), Vec::<String>::new());
         assert_eq!(ids("zzz"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn removing_a_message_lowers_the_unread_count_only_when_unread() {
+        let store = Store::open_in_memory().unwrap();
+        let mut inbox = folder("a");
+        inbox.unread = 1;
+        store.replace_mail_folders(&[inbox]).unwrap();
+        let mut read = message("r", "a", 2);
+        read.is_read = true;
+        store
+            .apply_mail_changes(&[read, message("u", "a", 1)], &[])
+            .unwrap();
+
+        assert!(store.remove_mail("r").unwrap());
+        assert_eq!(store.mail_folders().unwrap()[0].unread, 1);
+        assert!(store.remove_mail("u").unwrap());
+        assert_eq!(store.mail_folders().unwrap()[0].unread, 0);
+        assert!(!store.remove_mail("u").unwrap());
+        assert_eq!(store.mail_message_count("a").unwrap(), 0);
     }
 }

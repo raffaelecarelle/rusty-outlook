@@ -15,7 +15,7 @@ use gpui_kit::*;
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sync::{Bodies, Request, Status};
+use crate::sync::{Bodies, Request, Status, Target};
 
 const LIST_LIMIT: usize = 200;
 const TITLE_BAR_HEIGHT: f32 = 48.;
@@ -155,6 +155,24 @@ impl MailView {
         }
     }
 
+    /// Delete and Archive: a move on the server, then the cache drops the message. In demo
+    /// mode there is no server, so the cache drops it at once.
+    fn move_selected(&mut self, target: Target, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        match &self.wanted {
+            Some(wanted) => {
+                let _ = wanted.send(Request::Move(id, target));
+            }
+            None => {
+                let _ = self.store.remove_mail(&id);
+                self.load();
+                cx.notify();
+            }
+        }
+    }
+
     fn select_message(&mut self, id: String, cx: &mut Context<Self>) {
         if let Some(wanted) = &self.wanted {
             let known = self
@@ -258,8 +276,7 @@ impl MailView {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // ponytail: the actions are drawn but inert; reply/forward/delete/mark-read come with
-        // the composer and write-back slice.
+        // ponytail: Reply, Forward and Flag are drawn but inert; they come with the composer.
         let command = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(id)
@@ -316,8 +333,16 @@ impl MailView {
                             .child("New mail"),
                     ),
             )
-            .child(command("cmd-delete", IconName::Trash, "Delete"))
-            .child(command("cmd-archive", IconName::Folder, "Archive"))
+            .child(
+                command("cmd-delete", IconName::Trash, "Delete").on_click(
+                    cx.listener(|this, _, _, cx| this.move_selected(Target::Deleted, cx)),
+                ),
+            )
+            .child(
+                command("cmd-archive", IconName::Folder, "Archive").on_click(
+                    cx.listener(|this, _, _, cx| this.move_selected(Target::Archive, cx)),
+                ),
+            )
             .child(command("cmd-reply", IconName::Reply, "Reply"))
             .child(command("cmd-forward", IconName::Forward, "Forward"))
             .child(toggle)
@@ -858,5 +883,35 @@ mod tests {
         assert_eq!(shown(cx), 2);
         cx.simulate_input(" nothing like this");
         assert_eq!(shown(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn delete_and_archive_drop_the_selected_message(cx: &mut TestAppContext) {
+        use crate::sync::Target;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(store, None, Arc::default(), bodies, window, cx)
+        });
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.messages.len())
+        };
+
+        // Nothing selected: nothing happens.
+        view.update(cx, |view, cx| view.move_selected(Target::Deleted, cx));
+        assert_eq!(shown(cx), 24);
+
+        view.update(cx, |view, cx| view.select_message("demo-0".into(), cx));
+        view.update(cx, |view, cx| view.move_selected(Target::Deleted, cx));
+        assert_eq!(shown(cx), 23);
+        view.update(cx, |view, cx| view.select_message("demo-1".into(), cx));
+        view.update(cx, |view, cx| view.move_selected(Target::Archive, cx));
+        assert_eq!(shown(cx), 22);
+        // Opening a message read it, so only the 7 other unread ones are left.
+        let unread = view.read_with(cx, |view, _| view.folders[0].unread);
+        assert_eq!(unread, 7);
     }
 }

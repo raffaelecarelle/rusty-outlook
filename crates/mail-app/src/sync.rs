@@ -18,6 +18,23 @@ pub type Status = Arc<Mutex<String>>;
 /// Plain-text bodies by message id, or why one could not be loaded.
 pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
 
+/// Where Delete and Archive send a message.
+#[derive(Clone, Copy)]
+pub enum Target {
+    /// Deleted Items: the message can still be recovered there.
+    Deleted,
+    Archive,
+}
+
+impl Target {
+    fn well_known(self) -> &'static str {
+        match self {
+            Target::Deleted => "DeletedItems",
+            Target::Archive => "Archive",
+        }
+    }
+}
+
 pub enum Request {
     /// Sync this folder next.
     Folder(String),
@@ -25,6 +42,8 @@ pub enum Request {
     Body(String),
     /// Write the read flag to the server. The cache is already updated; a failure undoes it.
     Read(String, bool),
+    /// Move the message; the cache drops it once the server has.
+    Move(String, Target),
 }
 
 const POLL: Duration = Duration::from_secs(60);
@@ -119,19 +138,29 @@ async fn serve(
 ) {
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
-        let (mut wanted_folder, mut wanted_body, mut reads) = (None, None, Vec::new());
+        let (mut wanted_folder, mut wanted_body) = (None, None);
+        let (mut reads, mut moves) = (Vec::new(), Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Read(id, read) => reads.push((id, read)),
+                Request::Move(id, target) => moves.push((id, target)),
             }
         }
         for (id, read) in reads {
             if let Err(error) = mail.mark_read(&id, read).await {
                 let _ = store.set_mail_read(&id, !read);
                 say(status, format!("Could not change the read flag: {error}"));
+            }
+        }
+        for (id, target) in moves {
+            match mail.move_to(&id, target.well_known()).await {
+                Ok(()) => {
+                    let _ = store.remove_mail(&id);
+                }
+                Err(error) => say(status, format!("Could not move the message: {error}")),
             }
         }
         if let Some(id) = wanted_folder {
