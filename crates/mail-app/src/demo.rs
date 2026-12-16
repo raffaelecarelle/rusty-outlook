@@ -1,0 +1,57 @@
+//! Synthetic mailbox for `--demo`: no data from a real account.
+
+use store::{MailFolderRecord, MailMessageRecord, Store};
+
+const FOLDERS: [&str; 5] = ["Inbox", "Drafts", "Sent Items", "Archive", "Deleted Items"];
+const PEOPLE: [(&str, &str); 4] = [
+    ("Ann Example", "ann@example.test"),
+    ("Bob Sample", "bob@example.test"),
+    ("Carla Demo", "carla@example.test"),
+    ("Dan Fixture", "dan@example.test"),
+];
+const SUBJECTS: [&str; 6] = [
+    "Weekly planning",
+    "Invoice 2026-114",
+    "Lunch on Thursday?",
+    "Release notes draft",
+    "Your account summary",
+    "Re: design review",
+];
+
+pub fn fill(store: &Store) {
+    let folders: Vec<MailFolderRecord> = FOLDERS
+        .iter()
+        .map(|name| MailFolderRecord {
+            id: name.to_lowercase().replace(' ', "-"),
+            name: (*name).to_owned(),
+            parent_id: None,
+            unread: 0,
+            total: 0,
+        })
+        .collect();
+    store.replace_mail_folders(&folders).unwrap();
+    let base = 1_797_400_000_i64; // 2026-12-16
+    let messages: Vec<MailMessageRecord> = (0..24)
+        .map(|index| {
+            let (name, address) = PEOPLE[index % PEOPLE.len()];
+            let subject = SUBJECTS[index % SUBJECTS.len()];
+            MailMessageRecord {
+                id: format!("demo-{index}"),
+                folder_id: "inbox".into(),
+                subject: format!("{subject} #{}", index + 1),
+                preview: "This is demo text standing in for the first lines of a message. \
+                          Nothing here comes from a real mailbox."
+                    .into(),
+                from_name: Some(name.into()),
+                from_address: Some(address.into()),
+                to_addresses: "you@example.test".into(),
+                received_at: base - index as i64 * 5400,
+                is_read: index % 3 != 0,
+                has_attachments: index % 5 == 0,
+                importance: None,
+                conversation_id: None,
+            }
+        })
+        .collect();
+    store.apply_mail_changes(&messages, &[]).unwrap();
+}

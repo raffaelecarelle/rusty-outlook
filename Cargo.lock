@@ -4928,6 +4928,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mail-app"
+version = "0.10.1"
+dependencies = [
+ "app-base",
+ "chrono",
+ "gpui-kit",
+ "store",
+]
+
+[[package]]
 name = "mail-sync"
 version = "0.10.1"
 dependencies = [
