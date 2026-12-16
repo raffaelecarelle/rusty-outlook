@@ -241,13 +241,15 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs()
             );
+            // To, Cc and Bcc are all the account itself, so nothing leaves the mailbox.
+            let me = mail.my_address().await?;
             mail.send(&graph::NewMail {
                 subject: subject.clone(),
                 body: "Automated self-test of rusty-outlook. Safe to delete.".into(),
                 html: false,
-                to: vec![mail.my_address().await?],
-                cc: vec![],
-                bcc: vec![],
+                to: vec![me.clone()],
+                cc: vec![me.clone()],
+                bcc: vec![me],
                 save_to_sent: false,
             })
             .await?;
