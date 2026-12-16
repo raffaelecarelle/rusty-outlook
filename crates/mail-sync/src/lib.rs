@@ -18,6 +18,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[allow(async_fn_in_trait)]
 pub trait MailSource {
     async fn folders(&self) -> graph::Result<Vec<MailFolder>>;
+    async fn inbox_id(&self) -> graph::Result<String>;
     async fn delta(&self, folder: &str) -> graph::Result<MailPage<MailMessage>>;
     async fn delta_at(&self, link: &str) -> graph::Result<MailPage<MailMessage>>;
 }
@@ -25,6 +26,9 @@ pub trait MailSource {
 impl MailSource for OutlookMail {
     async fn folders(&self) -> graph::Result<Vec<MailFolder>> {
         OutlookMail::folders(self).await
+    }
+    async fn inbox_id(&self) -> graph::Result<String> {
+        OutlookMail::inbox_id(self).await
     }
     async fn delta(&self, folder: &str) -> graph::Result<MailPage<MailMessage>> {
         OutlookMail::delta(self, folder).await
@@ -44,7 +48,8 @@ pub struct SyncReport {
 
 pub async fn sync_folders(source: &impl MailSource, store: &Store) -> Result<usize> {
     let folders = source.folders().await?;
-    let records: Vec<MailFolderRecord> = folders
+    let inbox = source.inbox_id().await?;
+    let mut records: Vec<MailFolderRecord> = folders
         .into_iter()
         .filter(|folder| !folder.is_hidden)
         .map(|folder| MailFolderRecord {
@@ -55,6 +60,8 @@ pub async fn sync_folders(source: &impl MailSource, store: &Store) -> Result<usi
             total: folder.total_item_count,
         })
         .collect();
+    // The Inbox first, the rest in the server's order.
+    records.sort_by_key(|folder| folder.id != inbox);
     store.replace_mail_folders(&records)?;
     Ok(records.len())
 }
@@ -210,8 +217,12 @@ mod tests {
     }
 
     impl MailSource for Fake {
+        async fn inbox_id(&self) -> graph::Result<String> {
+            Ok("inbox".into())
+        }
         async fn folders(&self) -> graph::Result<Vec<MailFolder>> {
             Ok(serde_json::from_value(json!([
+                {"Id": "archive", "DisplayName": "Archive"},
                 {"Id": "inbox", "DisplayName": "Inbox", "UnreadItemCount": 1, "TotalItemCount": 2},
                 {"Id": "h", "DisplayName": "Hidden", "IsHidden": true}
             ]))
@@ -231,7 +242,14 @@ mod tests {
 
     async fn store_with_inbox(source: &Fake) -> Store {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(sync_folders(source, &store).await.unwrap(), 1);
+        assert_eq!(sync_folders(source, &store).await.unwrap(), 2);
+        let ids: Vec<String> = store
+            .mail_folders()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids, ["inbox", "archive"]);
         store
     }
 

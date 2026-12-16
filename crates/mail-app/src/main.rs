@@ -1,9 +1,11 @@
 //! Rusty Outlook: a native Outlook mail client. `--demo` runs on synthetic data.
 
 mod demo;
+mod sync;
 mod view;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use app_base::theme;
 use gpui_kit::*;
@@ -30,9 +32,28 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
+/// port; without it the window shows demo data.
+fn endpoint() -> Option<String> {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--endpoint" {
+            return arguments.next();
+        }
+    }
+    None
+}
+
 fn main() {
     let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
-    demo::fill(&store);
+    let status = Arc::new(Mutex::new(String::new()));
+    let wanted = match endpoint() {
+        Some(endpoint) => Some(sync::spawn(endpoint, store.clone(), status.clone())),
+        None => {
+            demo::fill(&store);
+            None
+        }
+    };
     Application::with_platform(gpui_kit::platform::current_platform(false))
         .with_assets(app_base::assets::AppAssets)
         .run(move |cx| {
@@ -41,8 +62,21 @@ fn main() {
             theme::apply(cx);
             cx.set_quit_mode(QuitMode::Explicit);
             let options = window_options(cx);
-            gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| MailView::new(store)))
-                .expect("failed to open the window");
+            let (_, view) = gpui_kit::open_window(options, cx, move |_, cx| {
+                cx.new(|_| MailView::new(store, wanted, status))
+            })
+            .expect("failed to open the window");
+            // The sync thread writes the cache; read it again now and then.
+            let view = view.downgrade();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    if view.update(cx, |view, cx| view.reload(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
         });

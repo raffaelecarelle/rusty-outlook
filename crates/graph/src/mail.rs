@@ -261,6 +261,23 @@ impl OutlookMail {
             .ok_or_else(|| Error::Decode("no EmailAddress in /me".into()))
     }
 
+    /// Id of the Inbox, which has no marker in the folder list.
+    pub async fn inbox_id(&self) -> Result<String> {
+        let answer = self
+            .session
+            .request(
+                Method::Get,
+                &format!("{API}/me/mailfolders/inbox?$select=Id"),
+                &Scope::new(RESOURCE, READ_SCOPE),
+                None,
+            )
+            .await?;
+        answer.body["Id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Decode("no Id for the inbox".into()))
+    }
+
     pub async fn folders(&self) -> Result<Vec<MailFolder>> {
         let mut page: MailPage<MailFolder> = self.get_page(&folders_url(), None).await?;
         let mut items = std::mem::take(&mut page.items);

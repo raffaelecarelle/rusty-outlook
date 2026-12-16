@@ -9,6 +9,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use store::{MailFolderRecord, MailMessageRecord, Store};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::sync::Status;
 
 const LIST_LIMIT: usize = 200;
 
@@ -18,16 +21,21 @@ pub struct MailView {
     folder: Option<String>,
     messages: Vec<MailMessageRecord>,
     selected: Option<String>,
+    /// Asks the sync thread to read a folder; `None` in demo mode.
+    wanted: Option<UnboundedSender<String>>,
+    status: Status,
 }
 
 impl MailView {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(store: Arc<Store>, wanted: Option<UnboundedSender<String>>, status: Status) -> Self {
         let mut view = MailView {
             store,
             folders: Vec::new(),
             folder: None,
             messages: Vec::new(),
             selected: None,
+            wanted,
+            status,
         };
         view.load();
         view
@@ -64,6 +72,9 @@ impl MailView {
     }
 
     fn select_folder(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(wanted) = &self.wanted {
+            let _ = wanted.send(id.clone());
+        }
         self.folder = Some(id);
         self.selected = None;
         self.load();
@@ -187,7 +198,14 @@ impl MailView {
                     .font_weight(FontWeight::BOLD)
                     .border_b_1()
                     .border_color(theme::border())
-                    .child(title),
+                    .child(div().flex_1().child(title))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme::text_muted())
+                            .child(self.status.lock().map(|s| s.clone()).unwrap_or_default()),
+                    ),
             )
             .child(
                 v_flex()

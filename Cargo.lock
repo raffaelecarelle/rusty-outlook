@@ -4934,7 +4934,11 @@ dependencies = [
  "app-base",
  "chrono",
  "gpui-kit",
+ "graph",
+ "mail-sync",
+ "session",
  "store",
+ "tokio",
 ]
 
 [[package]]
