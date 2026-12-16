@@ -250,6 +250,11 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 to: vec![me.clone()],
                 cc: vec![me.clone()],
                 bcc: vec![me],
+                attachments: vec![graph::NewAttachment {
+                    name: "selftest.txt".into(),
+                    content_type: "text/plain".into(),
+                    bytes: SELFTEST_FILE.to_vec(),
+                }],
                 save_to_sent: false,
             })
             .await?;
@@ -271,6 +276,18 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 return Ok(());
             };
             println!("arrived, unread: {}", message.is_read == Some(false));
+            let files = mail.attachments(&message.id).await?;
+            println!(
+                "attachments: {:?}",
+                files
+                    .iter()
+                    .map(|f| (f.is_file(), f.size))
+                    .collect::<Vec<_>>()
+            );
+            if let Some(file) = files.iter().find(|file| file.is_file()) {
+                let bytes = mail.attachment_bytes(&message.id, &file.id).await?;
+                println!("attachment bytes identical: {}", bytes == SELFTEST_FILE);
+            }
             for read in [true, false, true] {
                 mail.mark_read(&message.id, read).await?;
                 let now = mail.message(&message.id).await?.is_read;
@@ -307,6 +324,9 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
     }
     Ok(())
 }
+
+/// The file `mail-selftest` attaches and then reads back.
+const SELFTEST_FILE: &[u8] = b"rusty-outlook selftest attachment\n";
 
 #[tokio::main]
 async fn main() -> ExitCode {

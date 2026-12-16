@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use graph::{NewMail, OutlookMail};
+use graph::{MailAttachment, NewMail, OutlookMail};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
-use crate::body;
+use crate::{attachment, body};
 
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
@@ -18,6 +18,8 @@ pub type Status = Arc<Mutex<String>>;
 /// Result of the last send: `None` while it runs or before any.
 pub type Outbox = Arc<Mutex<Option<Result<(), String>>>>;
 pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
+/// The file attachments of the messages opened so far, by message id.
+pub type Attachments = Arc<Mutex<HashMap<String, Vec<MailAttachment>>>>;
 
 /// Where Delete and Archive send a message.
 #[derive(Clone, Copy)]
@@ -47,6 +49,8 @@ pub enum Request {
     Send(NewMail),
     /// Move the message; the cache drops it once the server has.
     Move(String, Target),
+    /// Download the attachment (of this message) into the Downloads folder.
+    Save(String, MailAttachment),
 }
 
 const POLL: Duration = Duration::from_secs(60);
@@ -65,6 +69,7 @@ pub fn spawn(
     store: Arc<Store>,
     status: Status,
     bodies: Bodies,
+    attachments: Attachments,
     outbox: Outbox,
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
@@ -75,7 +80,14 @@ pub fn spawn(
             tokio::join!(
                 sync_loop(&mail, &store, &status, folder_rx),
                 serve(
-                    &mail, &store, &status, &bodies, &outbox, requests, folder_tx
+                    &mail,
+                    &store,
+                    &status,
+                    &bodies,
+                    &attachments,
+                    &outbox,
+                    requests,
+                    folder_tx
                 ),
             );
         });
@@ -129,6 +141,7 @@ async fn serve(
     store: &Store,
     status: &Status,
     bodies: &Bodies,
+    attachments: &Attachments,
     outbox: &Outbox,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
@@ -136,7 +149,8 @@ async fn serve(
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
         let (mut wanted_folder, mut wanted_body) = (None, None);
-        let (mut reads, mut moves, mut sends) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut reads, mut moves, mut sends, mut saves) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
@@ -145,6 +159,7 @@ async fn serve(
                 Request::Read(id, read) => reads.push((id, read)),
                 Request::Move(id, target) => moves.push((id, target)),
                 Request::Send(draft) => sends.push(draft),
+                Request::Save(id, file) => saves.push((id, file)),
             }
         }
         for (id, read) in reads {
@@ -158,6 +173,9 @@ async fn serve(
             if let Ok(mut outbox) = outbox.lock() {
                 *outbox = Some(result);
             }
+        }
+        for (id, file) in saves {
+            say(status, save(mail, &id, &file).await);
         }
         for (id, target) in moves {
             match mail.move_to(&id, target.well_known()).await {
@@ -178,14 +196,59 @@ async fn serve(
             continue;
         }
         let outcome = match mail.message(&id).await {
-            Ok(message) => Ok(message
-                .body
-                .map(|body| body::to_text(&body.content_type, &body.content))
-                .unwrap_or_default()),
+            Ok(message) => {
+                // Before the body, so one redraw shows both.
+                if message.has_attachments == Some(true) {
+                    match mail.attachments(&id).await {
+                        Ok(list) => {
+                            let files = list
+                                .into_iter()
+                                .filter(|file| file.is_file() && !file.is_inline)
+                                .collect();
+                            if let Ok(mut attachments) = attachments.lock() {
+                                attachments.insert(id.clone(), files);
+                            }
+                        }
+                        Err(error) => {
+                            say(status, format!("Could not list the attachments: {error}"))
+                        }
+                    }
+                }
+                Ok(message
+                    .body
+                    .map(|body| body::to_text(&body.content_type, &body.content))
+                    .unwrap_or_default())
+            }
             Err(error) => Err(error.to_string()),
         };
         if let Ok(mut bodies) = bodies.lock() {
             bodies.insert(id, outcome);
         }
+    }
+}
+
+/// Downloads one attachment into the Downloads folder; the text says how it went.
+async fn save(mail: &OutlookMail, message: &str, file: &MailAttachment) -> String {
+    if file.size > attachment::MAX_BYTES {
+        return format!(
+            "{} is larger than {}",
+            file.name,
+            attachment::size_label(attachment::MAX_BYTES)
+        );
+    }
+    let Some(dir) = attachment::downloads() else {
+        return "No Downloads folder to save to".into();
+    };
+    let bytes = match mail.attachment_bytes(message, &file.id).await {
+        Ok(bytes) => bytes,
+        Err(error) => return format!("Could not download {}: {error}", file.name),
+    };
+    match attachment::save_to(&dir, &file.name, &bytes) {
+        Ok(path) => format!(
+            "Saved {} to {}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(error) => format!("Could not save {}: {error}", file.name),
     }
 }

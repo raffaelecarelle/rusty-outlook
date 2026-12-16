@@ -12,12 +12,12 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use graph::NewMail;
+use graph::{MailAttachment, NewMail};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::compose;
-use crate::sync::{Bodies, Outbox, Request, Status, Target};
+use crate::sync::{Attachments, Bodies, Outbox, Request, Status, Target};
+use crate::{attachment, compose};
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -68,6 +68,7 @@ pub struct MailView {
     wanted: Option<UnboundedSender<Request>>,
     status: Status,
     bodies: Bodies,
+    attachments: Attachments,
     seen_bodies: usize,
     search: Entity<InputState>,
     /// What the search box holds: the open folder shows only the messages that match.
@@ -86,6 +87,7 @@ impl MailView {
         status: Status,
         bodies: Bodies,
         outbox: Outbox,
+        attachments: Attachments,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -101,6 +103,7 @@ impl MailView {
             wanted,
             status,
             bodies,
+            attachments,
             seen_bodies: 0,
             search,
             query: String::new(),
@@ -155,7 +158,12 @@ impl MailView {
 
     /// Called twice a second: a new body redraws at once, the cache is read again when `full`.
     pub fn tick(&mut self, full: bool, cx: &mut Context<Self>) {
-        let bodies = self.bodies.lock().map(|bodies| bodies.len()).unwrap_or(0);
+        let bodies = self.bodies.lock().map(|bodies| bodies.len()).unwrap_or(0)
+            + self
+                .attachments
+                .lock()
+                .map(|files| files.len())
+                .unwrap_or(0);
         if full {
             self.load();
         }
@@ -291,6 +299,7 @@ impl MailView {
             to,
             cc,
             bcc,
+            attachments: Vec::new(),
             save_to_sent: true,
         };
         match &self.wanted {
@@ -1014,7 +1023,67 @@ impl MailView {
             )
     }
 
-    fn reading_pane(&self) -> impl IntoElement {
+    /// Asks the sync thread to save an attachment of the open message.
+    fn save_attachment(&mut self, message: &str, file: &MailAttachment) {
+        match &self.wanted {
+            Some(wanted) => {
+                let _ = wanted.send(Request::Save(message.to_owned(), file.clone()));
+                if let Ok(mut status) = self.status.lock() {
+                    *status = format!("Saving {}…", file.name);
+                }
+            }
+            None => {
+                if let Ok(mut status) = self.status.lock() {
+                    *status = "Saving is not available in the demo".into();
+                }
+            }
+        }
+    }
+
+    /// One chip per file attachment of the message; a click saves it to Downloads.
+    fn attachment_row(&self, message: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let files = self.attachments.lock().ok()?.get(message)?.clone();
+        if files.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(files.into_iter().enumerate().map(|(index, file)| {
+                    let id = message.to_owned();
+                    let label = file.name.clone();
+                    let size = attachment::size_label(file.size);
+                    h_flex()
+                        .id(format!("attachment-{index}"))
+                        .h(px(36.))
+                        .max_w(px(300.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .cursor_pointer()
+                        .hover(|chip| chip.bg(theme::row_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_attachment(&id, &file);
+                            cx.notify();
+                        }))
+                        .child(ic(IconName::Paperclip, 16., theme::text_muted()))
+                        .child(div().truncate().text_size(px(13.)).child(label))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(size),
+                        )
+                })),
+        )
+    }
+
+    fn reading_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let message = self
             .messages
             .iter()
@@ -1084,6 +1153,7 @@ impl MailView {
                     ),
             )
             .child(div().h(px(1.)).w_full().bg(theme::border()))
+            .children(self.attachment_row(&message.id, cx))
             .child(self.body(message))
     }
 }
@@ -1105,7 +1175,7 @@ impl Render for MailView {
             .child(if self.compose.is_some() {
                 self.compose_pane(cx).into_any_element()
             } else {
-                self.reading_pane().into_any_element()
+                self.reading_pane(cx).into_any_element()
             });
         v_flex()
             .size_full()
@@ -1236,6 +1306,7 @@ mod tests {
                 Arc::default(),
                 bodies,
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             )
@@ -1269,6 +1340,7 @@ mod tests {
                 None,
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 window,
                 cx,
@@ -1309,6 +1381,7 @@ mod tests {
                 Some(wanted),
                 Arc::default(),
                 bodies,
+                Arc::default(),
                 Arc::default(),
                 window,
                 cx,
@@ -1396,6 +1469,7 @@ mod tests {
                 Arc::default(),
                 bodies,
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             )
@@ -1427,6 +1501,7 @@ mod tests {
                 Arc::default(),
                 bodies,
                 Arc::default(),
+                Arc::default(),
                 window,
                 cx,
             );
@@ -1440,5 +1515,48 @@ mod tests {
         assert_eq!(shown(cx), 10);
         view.update(cx, |view, cx| view.show_more(cx));
         assert_eq!(shown(cx), 24);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_an_attachment_asks_the_sync_thread_to_save_it(cx: &mut TestAppContext) {
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let attachments = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::attachments(&attachments);
+        let status = Arc::new(Mutex::new(String::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view({
+            let (status, attachments) = (status.clone(), attachments.clone());
+            move |window, cx| {
+                MailView::new(
+                    store,
+                    Some(wanted),
+                    status,
+                    bodies,
+                    Arc::default(),
+                    attachments,
+                    window,
+                    cx,
+                )
+            }
+        });
+        view.update(cx, |view, cx| view.select_message("demo-0".into(), cx));
+        while requests.try_recv().is_ok() {}
+        let file = attachments.lock().unwrap()["demo-0"][0].clone();
+        view.update(cx, |view, _| view.save_attachment("demo-0", &file));
+        match requests.try_recv() {
+            Ok(Request::Save(id, saved)) => {
+                assert_eq!(
+                    (id.as_str(), saved.name.as_str()),
+                    ("demo-0", "Quarterly plan.pdf")
+                );
+            }
+            _ => panic!("expected a Save request"),
+        }
+        assert_eq!(*status.lock().unwrap(), "Saving Quarterly plan.pdf…");
     }
 }

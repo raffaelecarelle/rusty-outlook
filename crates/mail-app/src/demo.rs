@@ -71,3 +71,25 @@ pub fn fill(store: &Store, bodies: &Bodies) {
         );
     }
 }
+
+/// Two files on every message that shows a paperclip in the list.
+pub fn attachments(attachments: &crate::sync::Attachments) {
+    let mut attachments = attachments.lock().unwrap();
+    for index in (0..24).step_by(5) {
+        let file = |id: &str, name: &str, content_type: &str, size| graph::MailAttachment {
+            id: format!("demo-{index}-{id}"),
+            name: name.into(),
+            content_type: Some(content_type.into()),
+            size,
+            is_inline: false,
+            kind: None,
+        };
+        attachments.insert(
+            format!("demo-{index}"),
+            vec![
+                file("a", "Quarterly plan.pdf", "application/pdf", 482_000),
+                file("b", "notes.txt", "text/plain", 1_200),
+            ],
+        );
+    }
+}

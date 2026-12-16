@@ -8,6 +8,8 @@
 //! Verified against a real mailbox: folder list, message page, message body, delta with
 //! `Prefer: odata.track-changes`, `send`, `mark_read`. Not verified: the shape of a delta deletion.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -135,6 +137,42 @@ impl<T: DeserializeOwned> MailPage<T> {
     }
 }
 
+/// An attachment as listed, without its content.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MailAttachment {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    /// Shown inside the body (a picture in a signature), not as a file.
+    #[serde(default)]
+    pub is_inline: bool,
+    /// `#Microsoft.OutlookServices.FileAttachment`, or an item or a reference attachment.
+    #[serde(default, rename = "@odata.type")]
+    pub kind: Option<String>,
+}
+
+impl MailAttachment {
+    /// Only file attachments carry bytes that can be saved.
+    pub fn is_file(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_none_or(|kind| kind.ends_with(".FileAttachment"))
+    }
+}
+
+/// A file to send with a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// A message to send. `html` picks the body type.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewMail {
@@ -144,6 +182,7 @@ pub struct NewMail {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
+    pub attachments: Vec<NewAttachment>,
     pub save_to_sent: bool,
 }
 
@@ -176,6 +215,21 @@ pub(crate) fn message_url(id: &str) -> String {
 
 pub(crate) fn move_url(id: &str) -> String {
     format!("{}/move", message_url(id))
+}
+
+pub(crate) fn attachments_url(message: &str) -> String {
+    format!(
+        "{}/attachments?$select=Id,Name,ContentType,Size,IsInline",
+        message_url(message)
+    )
+}
+
+pub(crate) fn attachment_url(message: &str, attachment: &str) -> String {
+    format!(
+        "{}/attachments/{}",
+        message_url(message),
+        encode(attachment)
+    )
 }
 
 pub(crate) fn send_url() -> String {
@@ -216,6 +270,12 @@ pub fn send_mail_body(mail: &NewMail) -> Value {
             "ToRecipients": recipients(&mail.to),
             "CcRecipients": recipients(&mail.cc),
             "BccRecipients": recipients(&mail.bcc),
+            "Attachments": mail.attachments.iter().map(|file| json!({
+                "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+                "Name": file.name,
+                "ContentType": file.content_type,
+                "ContentBytes": STANDARD.encode(&file.bytes),
+            })).collect::<Vec<_>>(),
         },
         "SaveToSentItems": mail.save_to_sent,
     })
@@ -324,6 +384,35 @@ impl OutlookMail {
             .request(Method::Get, &url, &Scope::new(RESOURCE, READ_SCOPE), None)
             .await?;
         Ok(serde_json::from_value(answer.body)?)
+    }
+
+    /// The attachments of a message, without their bytes.
+    pub async fn attachments(&self, message: &str) -> Result<Vec<MailAttachment>> {
+        let mut page: MailPage<MailAttachment> =
+            self.get_page(&attachments_url(message), None).await?;
+        let mut items = std::mem::take(&mut page.items);
+        while let Some(link) = page.next_link.take() {
+            page = self.get_page(&link, None).await?;
+            items.append(&mut page.items);
+        }
+        Ok(items)
+    }
+
+    /// The bytes of a file attachment. The REST API sends them as base64 inside the JSON, so
+    /// the whole file is in memory twice or more: callers cap the size first.
+    pub async fn attachment_bytes(&self, message: &str, attachment: &str) -> Result<Vec<u8>> {
+        let url = attachment_url(message, attachment);
+        ensure_outlook_url(&url)?;
+        let answer = self
+            .session
+            .request(Method::Get, &url, &Scope::new(RESOURCE, READ_SCOPE), None)
+            .await?;
+        let text = answer.body["ContentBytes"]
+            .as_str()
+            .ok_or_else(|| Error::Decode("the attachment has no ContentBytes".into()))?;
+        STANDARD
+            .decode(text)
+            .map_err(|error| Error::Decode(format!("attachment is not base64: {error}")))
     }
 
     /// Moves a message to a folder given by id or well-known name (`DeletedItems`, `Archive`).
@@ -455,6 +544,11 @@ mod tests {
             to: vec!["a@example.test".into()],
             cc: vec!["c@example.test".into()],
             bcc: vec!["b@example.test".into()],
+            attachments: vec![NewAttachment {
+                name: "a.txt".into(),
+                content_type: "text/plain".into(),
+                bytes: b"hi".to_vec(),
+            }],
             save_to_sent: true,
         });
         assert_eq!(body["Message"]["Body"]["ContentType"], "HTML");
@@ -470,6 +564,38 @@ mod tests {
             body["Message"]["BccRecipients"][0]["EmailAddress"]["Address"],
             "b@example.test"
         );
+        let file = &body["Message"]["Attachments"][0];
+        assert_eq!(
+            file["@odata.type"],
+            "#Microsoft.OutlookServices.FileAttachment"
+        );
+        assert_eq!(
+            (file["Name"].as_str(), file["ContentBytes"].as_str()),
+            (Some("a.txt"), Some("aGk="))
+        );
         assert_eq!(body["SaveToSentItems"], true);
+    }
+
+    #[test]
+    fn attachments_parse_and_only_files_can_be_saved() {
+        let page: MailPage<MailAttachment> = MailPage::parse(json!({"value": [
+            {"@odata.type": "#Microsoft.OutlookServices.FileAttachment", "Id": "a1",
+             "Name": "plan.pdf", "ContentType": "application/pdf", "Size": 2048, "IsInline": false},
+            {"@odata.type": "#Microsoft.OutlookServices.ItemAttachment", "Id": "a2",
+             "Name": "Forwarded mail", "Size": 10, "IsInline": false},
+            {"Id": "a3", "Name": "logo.png", "IsInline": true}
+        ]}))
+        .unwrap();
+        let files: Vec<_> = page.items.iter().map(MailAttachment::is_file).collect();
+        assert_eq!(files, [true, false, true]);
+        assert_eq!((page.items[0].size, page.items[2].is_inline), (2048, true));
+        assert_eq!(
+            attachment_url("m/1", "a=="),
+            format!(
+                "{API}/me/messages/{}/attachments/{}",
+                encode("m/1"),
+                encode("a==")
+            )
+        );
     }
 }
