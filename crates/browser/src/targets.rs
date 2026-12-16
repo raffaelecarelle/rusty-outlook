@@ -6,8 +6,6 @@ use url::Url;
 use crate::error::BrowserError;
 
 const LOGIN_HOSTS: [&str; 2] = ["login.microsoftonline.com", "login.live.com"];
-/// Outlook tabs earlier versions opened next to Teams; nothing uses them any more.
-const RETIRED_HOSTS: [&str; 2] = ["outlook.office.com", "outlook.cloud.microsoft"];
 /// The real app host, also when a MCAS session proxy sits in front of it
 /// (teams.cloud.microsoft.mcas.ms is teams.cloud.microsoft).
 fn unproxied_host(host: &str) -> &str {
@@ -30,14 +28,17 @@ pub(crate) fn has_mcas_app_tab(tabs: &[Tab]) -> bool {
 pub enum App {
     Teams,
     Personal,
+    Outlook,
 }
 
 /// Apps the managed browser launches for a work session.
 pub const APPS: [App; 1] = [App::Teams];
 /// Apps the managed browser launches for a personal Teams Free session.
 pub const PERSONAL_APPS: [App; 1] = [App::Personal];
-/// Every known Teams surface, including personal, for tab classification.
-const KNOWN_APPS: [App; 2] = [App::Teams, App::Personal];
+/// Apps the managed browser launches for an Outlook mail session.
+pub const OUTLOOK_APPS: [App; 1] = [App::Outlook];
+/// Every known surface, including personal and Outlook, for tab classification.
+const KNOWN_APPS: [App; 3] = [App::Teams, App::Personal, App::Outlook];
 
 impl App {
     /// With `mcas` through the MCAS proxy, else on the app's own host.
@@ -45,12 +46,14 @@ impl App {
         match self {
             App::Teams => session::App::Teams.start_url(mcas),
             App::Personal => session::App::Personal.start_url(mcas),
+            App::Outlook => session::App::Outlook.start_url(mcas),
         }
     }
 
     fn park_path(self) -> &'static str {
         match self {
             App::Teams | App::Personal => "/robots.txt",
+            App::Outlook => "/owa/favicon.ico",
         }
     }
 
@@ -58,6 +61,7 @@ impl App {
         match self {
             App::Teams => &["teams.cloud.microsoft", "teams.microsoft.com"],
             App::Personal => &["teams.live.com"],
+            App::Outlook => &["outlook.cloud.microsoft", "outlook.office.com"],
         }
     }
 
@@ -65,6 +69,7 @@ impl App {
         match self {
             App::Teams => "teams",
             App::Personal => "teams-personal",
+            App::Outlook => "outlook",
         }
     }
 }
@@ -262,9 +267,9 @@ pub(crate) fn provider_candidates<'a>(tabs: &'a [Tab], apps: &[App]) -> Vec<&'a 
     tabs.iter()
         .filter(|tab| tab.secure && !tab.login && tab.app.is_none())
         .filter(|tab| {
-            tab.host.as_deref().is_some_and(|host| {
-                !RETIRED_HOSTS.contains(&unproxied_host(host)) && !on_microsoft_domain(host)
-            })
+            tab.host
+                .as_deref()
+                .is_some_and(|host| !on_microsoft_domain(host))
         })
         .collect()
 }
@@ -323,16 +328,7 @@ pub(crate) fn closable_tab_ids(
     apps: &[App],
     attached: &HashSet<String>,
 ) -> Vec<String> {
-    let mut duplicates: Vec<String> = tabs
-        .iter()
-        .filter(|tab| !attached.contains(&tab.id))
-        .filter(|tab| {
-            tab.host
-                .as_deref()
-                .is_some_and(|host| RETIRED_HOSTS.contains(&host))
-        })
-        .map(|tab| tab.id.clone())
-        .collect();
+    let mut duplicates: Vec<String> = Vec::new();
     for &app in apps {
         let mut candidates: Vec<&Tab> = tabs.iter().filter(|tab| tab.app == Some(app)).collect();
         candidates.sort_by_key(|tab| (!attached.contains(&tab.id), tab.parked));
@@ -383,7 +379,7 @@ mod tests {
     fn keeps_pages_only_and_hosts_only() {
         let tabs = parse_tabs(LIST.as_bytes()).unwrap();
         assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs[0].app, None);
+        assert_eq!(tabs[0].app, Some(App::Outlook));
         assert_eq!(tabs[0].host.as_deref(), Some("outlook.cloud.microsoft"));
         assert_eq!(tabs[1].app, Some(App::Teams));
         assert_eq!(
@@ -663,17 +659,21 @@ mod tests {
         )
         .unwrap();
         assert!(tabs[0].parked && tabs[0].app == Some(App::Teams));
-        assert!(tabs[1].app.is_none());
+        assert!(tabs[1].parked && tabs[1].app == Some(App::Outlook));
         assert!(!tabs[2].parked && tabs[2].app == Some(App::Teams));
         assert!(!tabs[3].parked && tabs[3].app.is_none());
-        assert!(tabs[..1].iter().all(|tab| !tab.login));
+        assert!(tabs[..2].iter().all(|tab| !tab.login));
         assert_eq!(
-            login_state(&tabs[..1], &APPS, &HashSet::new()),
+            login_state(&tabs[..2], &APPS, &HashSet::new()),
             LoginState::NotRequired
         );
         assert_eq!(
-            app_tab(&tabs[..1], App::Teams).map(|tab| tab.id.as_str()),
+            app_tab(&tabs[..2], App::Teams).map(|tab| tab.id.as_str()),
             Some("T")
+        );
+        assert_eq!(
+            app_tab(&tabs[..2], App::Outlook).map(|tab| tab.id.as_str()),
+            Some("O")
         );
     }
 
@@ -687,9 +687,10 @@ mod tests {
             page("l", "https://login.microsoftonline.com/"),
         ];
         let attached: HashSet<String> = ["b".to_owned()].into();
-        assert_eq!(closable_tab_ids(&tabs, &APPS, &attached), ["o", "a", "c"]);
-        let both: HashSet<String> = ["a".to_owned(), "b".to_owned(), "o".to_owned()].into();
+        assert_eq!(closable_tab_ids(&tabs, &APPS, &attached), ["a", "c"]);
+        let both: HashSet<String> = ["a".to_owned(), "b".to_owned()].into();
         assert_eq!(closable_tab_ids(&tabs, &APPS, &both), ["c"]);
+        assert!(closable_tab_ids(&tabs, &OUTLOOK_APPS, &HashSet::new()).is_empty());
     }
 
     #[test]

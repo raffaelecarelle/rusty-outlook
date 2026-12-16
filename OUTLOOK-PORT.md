@@ -63,3 +63,10 @@ Servono Rust (edition 2024), clang 21+, mold e le librerie elencate in README. S
 4. Migration `store` e `MailSyncEngine` con delta.
 5. UI minima: cartelle, lista, lettura plain-text. Poi HTML sanitizzato, composer, ricerca, calendario.
 6. Demo mode (`--demo`) con dati finti, come upstream.
+
+## 7. Stato (16 dic 2026)
+
+- Fatto: `App::Outlook` reintrodotto in `session` (`SessionConfig::for_outlook()`) e `browser` (`OUTLOOK_APPS`); i tab Outlook non vengono più chiusi. Test di `session` e `browser` verdi, `graph` compila.
+- Build locale senza clang/mold: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test -p session`.
+- Non verificato: `webview` e `app` (servono `libasound2-dev` e il resto delle librerie del README, richiedono sudo). Il codice `cfg(windows)` non è compilato.
+- Da fare: fetta 1 (rimozione `calling`), poi 2-6 del piano.

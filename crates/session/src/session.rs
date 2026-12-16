@@ -83,6 +83,15 @@ impl SessionConfig {
             ..SessionConfig::default()
         }
     }
+
+    /// Outlook mail client: page-fetch only (tokens stay in the OWA tab), `outlook.*` tab.
+    pub fn for_outlook() -> Self {
+        SessionConfig {
+            native_http: false,
+            apps: &App::OUTLOOK,
+            ..SessionConfig::default()
+        }
+    }
 }
 
 #[derive(Default)]

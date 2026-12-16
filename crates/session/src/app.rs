@@ -8,6 +8,8 @@ pub enum App {
     Teams,
     /// Teams Free on `teams.live.com` (ADR 0031). Not in [`App::ALL`] until the personal session is wired.
     Personal,
+    /// Outlook on the web: the mail client's token source (Mail.* tokens live in OWA's MSAL cache).
+    Outlook,
 }
 
 impl App {
@@ -15,6 +17,8 @@ impl App {
     pub const ALL: [App; 1] = [App::Teams];
     /// Personal Teams Free tab set (ADR 0031).
     pub const PERSONAL: [App; 1] = [App::Personal];
+    /// Outlook mail client tab set.
+    pub const OUTLOOK: [App; 1] = [App::Outlook];
 
     pub fn origins(self) -> &'static [&'static str] {
         match self {
@@ -23,6 +27,10 @@ impl App {
                 "https://teams.microsoft.com",
             ],
             App::Personal => &["https://teams.live.com"],
+            App::Outlook => &[
+                "https://outlook.cloud.microsoft",
+                "https://outlook.office.com",
+            ],
         }
     }
 
@@ -33,6 +41,8 @@ impl App {
             (App::Teams, false) => "https://teams.cloud.microsoft/",
             (App::Teams, true) => "https://teams.cloud.microsoft.mcas.ms/",
             (App::Personal, _) => "https://teams.live.com/",
+            (App::Outlook, false) => "https://outlook.cloud.microsoft/mail/",
+            (App::Outlook, true) => "https://outlook.cloud.microsoft.mcas.ms/mail/",
         }
     }
 
@@ -42,6 +52,8 @@ impl App {
             (App::Teams, false) => "https://teams.cloud.microsoft/robots.txt",
             (App::Teams, true) => "https://teams.cloud.microsoft.mcas.ms/robots.txt",
             (App::Personal, _) => "https://teams.live.com/robots.txt",
+            (App::Outlook, false) => "https://outlook.cloud.microsoft/owa/favicon.ico",
+            (App::Outlook, true) => "https://outlook.cloud.microsoft.mcas.ms/owa/favicon.ico",
         }
     }
 
@@ -88,6 +100,7 @@ impl std::fmt::Display for App {
         formatter.write_str(match self {
             App::Teams => "teams",
             App::Personal => "teams-personal",
+            App::Outlook => "outlook",
         })
     }
 }
@@ -258,5 +271,23 @@ mod tests {
         assert!(App::Personal.is_app_url("https://teams.live.com/v2/"));
         assert!(!App::Personal.is_app_url("https://teams.cloud.microsoft/"));
         assert!(!App::ALL.contains(&App::Personal));
+    }
+
+    #[test]
+    fn outlook_app_uses_the_owa_hosts() {
+        assert_eq!(
+            App::Outlook.start_url(false),
+            "https://outlook.cloud.microsoft/mail/"
+        );
+        assert_eq!(
+            App::Outlook.park_url(true),
+            "https://outlook.cloud.microsoft.mcas.ms/owa/favicon.ico"
+        );
+        assert!(App::Outlook.is_app_url("https://outlook.office.com/mail/"));
+        assert!(App::Outlook.is_app_url("https://outlook.cloud.microsoft.mcas.ms/mail/"));
+        assert!(!App::Outlook.is_app_url("https://outlook.office.com.evil.example/"));
+        assert!(!App::Outlook.is_app_url("https://teams.cloud.microsoft/"));
+        assert!(!App::ALL.contains(&App::Outlook));
+        assert!(App::Outlook.is_park_url("https://outlook.cloud.microsoft/owa/favicon.ico"));
     }
 }
