@@ -1,4 +1,12 @@
-//! Text rules of the composer: subjects, quoting and recipients.
+//! Rules of the composer: subjects, quoting, recipients and attached files.
+
+use std::path::Path;
+
+use graph::NewAttachment;
+
+/// Most bytes of files attached to one message.
+// ponytail: 10 MB in all, sent inline in the request; bigger files need an upload session.
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Most recipients accepted in one message.
 const MAX_RECIPIENTS: usize = 50;
@@ -72,6 +80,53 @@ pub fn optional_recipients(text: &str) -> Result<Vec<String>, String> {
     recipients(text)
 }
 
+/// Reads a file to attach. Refuses what is not a regular file or alone exceeds the limit,
+/// before reading it.
+pub fn read_attachment(path: &Path) -> Result<NewAttachment, String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| "That is not a file".to_owned())?;
+    let metadata = std::fs::metadata(path).map_err(|error| format!("{name}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{name} is not a file"));
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!("{name} is larger than 10 MB"));
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
+    // ponytail: every file goes as octet-stream; the receiver's client picks by the extension.
+    Ok(NewAttachment {
+        name,
+        content_type: "application/octet-stream".into(),
+        bytes,
+    })
+}
+
+/// Adds the files that fit under the total limit; the error names the first that did not.
+pub fn add_attachments(
+    files: &mut Vec<NewAttachment>,
+    new: Vec<Result<NewAttachment, String>>,
+) -> Option<String> {
+    let mut problem = None;
+    for file in new {
+        match file {
+            Ok(file) => {
+                let used: usize = files.iter().map(|f| f.bytes.len()).sum();
+                if used + file.bytes.len() > MAX_ATTACHMENT_BYTES {
+                    problem.get_or_insert(format!("{} does not fit under 10 MB in all", file.name));
+                } else {
+                    files.push(file);
+                }
+            }
+            Err(error) => {
+                problem.get_or_insert(error);
+            }
+        }
+    }
+    problem
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +160,58 @@ mod tests {
         assert!(recipients("a@b@c.org").is_err());
         assert!(optional_recipients(" ").unwrap().is_empty());
         assert!(optional_recipients("nobody").is_err());
+    }
+
+    #[test]
+    fn files_are_read_and_the_limits_hold() {
+        let dir = std::env::temp_dir().join(format!("rusty-outlook-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("a.txt");
+        std::fs::write(&small, b"hi").unwrap();
+        let file = read_attachment(&small).unwrap();
+        assert_eq!(
+            (file.name.as_str(), file.bytes.as_slice()),
+            ("a.txt", &b"hi"[..])
+        );
+        assert!(read_attachment(&dir).unwrap_err().contains("not a file"));
+        assert!(read_attachment(&dir.join("missing")).is_err());
+        let big = dir.join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            read_attachment(&big)
+                .unwrap_err()
+                .contains("larger than 10 MB")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let part = |name: &str, len: usize| {
+            Ok(NewAttachment {
+                name: name.into(),
+                content_type: String::new(),
+                bytes: vec![0; len],
+            })
+        };
+        let mut files = Vec::new();
+        let problem = add_attachments(
+            &mut files,
+            vec![
+                part("a", 6 << 20),
+                part("b", 5 << 20),
+                part("c", 1),
+                Err("x failed".into()),
+            ],
+        );
+        // "b" does not fit after "a"; "c" does; the first problem is the one told.
+        assert_eq!(
+            files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert_eq!(
+            problem.as_deref(),
+            Some("b does not fit under 10 MB in all")
+        );
     }
 }

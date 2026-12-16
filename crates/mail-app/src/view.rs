@@ -12,7 +12,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use graph::{MailAttachment, NewMail};
+use graph::{MailAttachment, NewAttachment, NewMail};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -53,6 +53,8 @@ struct Compose {
     bcc: Entity<InputState>,
     subject: Entity<InputState>,
     body: Entity<TextareaState>,
+    /// Files to send with the message.
+    files: Vec<NewAttachment>,
     sending: bool,
     error: Option<String>,
 }
@@ -257,10 +259,61 @@ impl MailView {
             bcc: bcc_input,
             subject: subject_input,
             body,
+            files: Vec::new(),
             sending: false,
             error: None,
         });
         cx.notify();
+    }
+
+    /// Asks for files with the system picker and attaches what was chosen.
+    fn attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose.as_ref().is_none_or(|compose| compose.sending) {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(chosen) = receiver.await else { return };
+            let paths = match chosen {
+                Ok(Some(paths)) => paths,
+                Ok(None) => return,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.set_compose_error(error.to_string(), cx))
+                        .ok();
+                    return;
+                }
+            };
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .iter()
+                        .map(|path| compose::read_attachment(path))
+                        .collect()
+                })
+                .await;
+            this.update(cx, |this, cx| this.add_files(read, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn set_compose_error(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(compose) = &mut self.compose {
+            compose.error = Some(error);
+            cx.notify();
+        }
+    }
+
+    fn add_files(&mut self, read: Vec<Result<NewAttachment, String>>, cx: &mut Context<Self>) {
+        if let Some(compose) = &mut self.compose {
+            compose.error = compose::add_attachments(&mut compose.files, read);
+            cx.notify();
+        }
     }
 
     fn send_compose(&mut self, cx: &mut Context<Self>) {
@@ -275,6 +328,7 @@ impl MailView {
         let bcc = compose.bcc.read(cx).value().to_string();
         let subject = compose.subject.read(cx).value().to_string();
         let body = compose.body.read(cx).value().to_string();
+        let files = compose.files.clone();
         let lists = compose::recipients(&to).and_then(|to| {
             Ok((
                 to,
@@ -299,7 +353,7 @@ impl MailView {
             to,
             cc,
             bcc,
-            attachments: Vec::new(),
+            attachments: files,
             save_to_sent: true,
         };
         match &self.wanted {
@@ -363,6 +417,70 @@ impl MailView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if sending { "Sending…" } else { "Send" }),
             );
+        let attach = h_flex()
+            .id("compose-attach")
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .when(!sending, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme::row_hover()))
+                    .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx)))
+            })
+            .child(ic(IconName::Paperclip, 16., theme::text()))
+            .child("Attach");
+        let chips =
+            h_flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(compose.files.iter().enumerate().map(|(index, file)| {
+                    h_flex()
+                        .h(px(32.))
+                        .max_w(px(300.))
+                        .pl(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(ic(IconName::Paperclip, 16., theme::text_muted()))
+                        .child(div().truncate().text_size(px(13.)).child(file.name.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(attachment::size_label(file.bytes.len() as u64)),
+                        )
+                        .child(
+                            div()
+                                .id(format!("compose-remove-{index}"))
+                                .size(px(28.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .when(!sending, |button| {
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|button| button.bg(theme::row_hover()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(compose) = &mut this.compose {
+                                                if index < compose.files.len() {
+                                                    compose.files.remove(index);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                })
+                                .child(ic(IconName::X, 14., theme::text_muted())),
+                        )
+                }));
         let discard = h_flex()
             .id("compose-discard")
             .h(px(32.))
@@ -397,6 +515,7 @@ impl MailView {
                             .font_weight(FontWeight::BOLD)
                             .child(compose.title),
                     )
+                    .child(attach)
                     .child(discard)
                     .child(send),
             )
@@ -428,6 +547,7 @@ impl MailView {
                     .bordered(false)
                     .into_any_element(),
             ))
+            .when(!compose.files.is_empty(), |pane| pane.child(chips))
             .child(
                 div()
                     .id("compose-body")
@@ -1558,5 +1678,61 @@ mod tests {
             _ => panic!("expected a Save request"),
         }
         assert_eq!(*status.lock().unwrap(), "Saving Quarterly plan.pdf…");
+    }
+
+    #[gpui_kit::test]
+    fn attached_files_go_into_the_draft_and_can_be_removed(cx: &mut TestAppContext) {
+        use super::{ComposeKind, NewAttachment};
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_compose(ComposeKind::Blank, window, cx);
+                let compose = view.compose.as_ref().unwrap();
+                compose.to.update(cx, |input, cx| {
+                    input.set_value("a@example.test", window, cx)
+                });
+            })
+        });
+        let file = |name: &str, len: usize| {
+            Ok(NewAttachment {
+                name: name.into(),
+                content_type: "application/octet-stream".into(),
+                bytes: vec![1; len],
+            })
+        };
+        view.update(cx, |view, cx| {
+            view.add_files(vec![file("a.bin", 10), file("b.bin", 20)], cx)
+        });
+        // Removing the first leaves the second.
+        view.update(cx, |view, _| {
+            view.compose.as_mut().unwrap().files.remove(0);
+        });
+        view.update(cx, |view, cx| view.send_compose(cx));
+        match requests.try_recv() {
+            Ok(Request::Send(draft)) => {
+                assert_eq!(draft.attachments.len(), 1);
+                assert_eq!(draft.attachments[0].name, "b.bin");
+                assert_eq!(draft.attachments[0].bytes.len(), 20);
+            }
+            _ => panic!("expected a Send request"),
+        }
     }
 }
