@@ -1,11 +1,14 @@
-//! The three panes: folders, message list, reading pane.
+//! Outlook-style shell: title bar with search, app rail, command bar, folder pane,
+//! message list and reading pane. Mirrors the layout of new Outlook the way Rusty Teams
+//! mirrors Teams.
 
 use std::sync::Arc;
 
 use app_base::theme;
 use chrono::{Local, TimeZone};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use store::{MailFolderRecord, MailMessageRecord, Store};
@@ -14,6 +17,22 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::sync::Status;
 
 const LIST_LIMIT: usize = 200;
+const TITLE_BAR_HEIGHT: f32 = 48.;
+const SEARCH_WIDTH: f32 = 470.;
+const RAIL_WIDTH: f32 = 56.;
+const FOLDER_WIDTH: f32 = 240.;
+const LIST_WIDTH: f32 = 400.;
+/// Outlook blue: text and bars on the dark surface, button fill.
+const BLUE_TEXT: u32 = 0x479ef5;
+const BLUE_FILL: u32 = 0x0f6cbd;
+
+fn blue() -> Hsla {
+    theme::color(BLUE_TEXT)
+}
+
+fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
+    Icon::new(name).size(px(size)).text_color(color)
+}
 
 pub struct MailView {
     store: Arc<Store>,
@@ -21,6 +40,7 @@ pub struct MailView {
     folder: Option<String>,
     messages: Vec<MailMessageRecord>,
     selected: Option<String>,
+    unread_only: bool,
     /// Asks the sync thread to read a folder; `None` in demo mode.
     wanted: Option<UnboundedSender<String>>,
     status: Status,
@@ -34,6 +54,7 @@ impl MailView {
             folder: None,
             messages: Vec::new(),
             selected: None,
+            unread_only: false,
             wanted,
             status,
         };
@@ -86,41 +107,342 @@ impl MailView {
         cx.notify();
     }
 
-    fn folder_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.folders.iter().map(|folder| {
-            let id = folder.id.clone();
-            let active = Some(&folder.id) == self.folder.as_ref();
+    fn title_bar(&self) -> impl IntoElement {
+        let bar = TitleBar::new()
+            .h(px(TITLE_BAR_HEIGHT))
+            .border_b_0()
+            .bg(theme::background())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .h_full()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(ic(IconName::Mail, 18., blue()))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Outlook"),
+                    ),
+            );
+        // ponytail: the search box is only drawn; wire it to an FTS query over the cache.
+        let search = h_flex()
+            .absolute()
+            .top(px(8.))
+            .left(relative(0.5))
+            .ml(px(-SEARCH_WIDTH / 2.))
+            .w(px(SEARCH_WIDTH))
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(theme::surface_raised())
+            .text_size(px(13.))
+            .text_color(theme::text_muted())
+            .child(ic(IconName::Search, 14., theme::text_muted()))
+            .child("Search");
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .child(bar)
+            .child(search)
+    }
+
+    fn rail(&self) -> impl IntoElement {
+        let item = |icon: IconName, label: &'static str, active: bool| {
+            let color = if active { blue() } else { theme::text_muted() };
+            v_flex()
+                .id(label)
+                .w(px(48.))
+                .h(px(52.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .rounded(px(10.))
+                .when(active, |item| item.bg(theme::surface_raised()))
+                .when(!active, |item| {
+                    item.hover(|item| item.bg(theme::row_hover()))
+                })
+                .child(ic(icon, 20., color))
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .child(label),
+                )
+        };
+        // ponytail: Calendar and People are placeholders until those tabs exist.
+        v_flex()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(item(IconName::Mail, "Mail", true))
+            .child(item(IconName::Calendar, "Calendar", false))
+            .child(item(IconName::Users, "People", false))
+    }
+
+    fn command_bar(&self) -> impl IntoElement {
+        // ponytail: the actions are drawn but inert; reply/forward/delete/mark-read come with
+        // the composer and write-back slice.
+        let command = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
-                .id(ElementId::Name(format!("folder-{}", folder.id).into()))
+                .id(id)
                 .h(px(32.))
                 .px(px(10.))
-                .gap(px(8.))
+                .gap(px(6.))
                 .items_center()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(active, |row| row.bg(theme::popup_hover()))
-                .hover(|row| row.bg(theme::row_hover()))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_folder(id.clone(), cx)))
-                .child(div().flex_1().truncate().child(folder.name.clone()))
-                .when(folder.unread > 0, |row| {
-                    row.child(
+                .hover(|button| button.bg(theme::row_hover()))
+                .child(ic(icon, 16., theme::text_soft()))
+                .child(div().text_size(px(13.)).child(label))
+        };
+        h_flex()
+            .flex_none()
+            .h(px(44.))
+            .px(px(12.))
+            .gap(px(4.))
+            .items_center()
+            .child(
+                h_flex()
+                    .id("new-mail")
+                    .h(px(32.))
+                    .px(px(14.))
+                    .mr(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(theme::color(BLUE_FILL))
+                    .hover(|button| button.opacity(0.9))
+                    .text_color(white())
+                    .child(ic(IconName::Pencil, 16., white()))
+                    .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(theme::accent_text())
-                            .child(folder.unread.to_string()),
-                    )
-                })
-        });
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New mail"),
+                    ),
+            )
+            .child(command("cmd-delete", IconName::Trash, "Delete"))
+            .child(command("cmd-archive", IconName::Folder, "Archive"))
+            .child(command("cmd-reply", IconName::Reply, "Reply"))
+            .child(command("cmd-forward", IconName::Forward, "Forward"))
+            .child(command("cmd-read", IconName::MailOpen, "Read / Unread"))
+            .child(command("cmd-flag", IconName::Flag, "Flag"))
+    }
+
+    fn folder_row(
+        &self,
+        prefix: &str,
+        folder: &MailFolderRecord,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = folder.id.clone();
+        let active = Some(&folder.id) == self.folder.as_ref();
+        h_flex()
+            .id(ElementId::Name(format!("{prefix}-{}", folder.id).into()))
+            .relative()
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(10.))
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |row| {
+                row.bg(theme::surface_raised()).child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(8.))
+                        .bottom(px(8.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(blue()),
+                )
+            })
+            .hover(|row| row.bg(theme::row_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_folder(id.clone(), cx)))
+            .child(ic(
+                folder_icon(&folder.name),
+                16.,
+                if active { blue() } else { theme::text_soft() },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .when(active || folder.unread > 0, |name| {
+                        name.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(folder.name.clone()),
+            )
+            .when(folder.unread > 0, |row| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(blue())
+                        .child(folder.unread.to_string()),
+                )
+            })
+    }
+
+    fn folder_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let section = |label: &'static str| {
+            h_flex()
+                .h(px(32.))
+                .px(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(ic(IconName::ChevronDown, 14., theme::text_muted()))
+                .child(label)
+        };
+        let favorites: Vec<_> = self
+            .folders
+            .iter()
+            .filter(|folder| {
+                matches!(
+                    folder_icon(&folder.name),
+                    IconName::Inbox | IconName::Send | IconName::File
+                )
+            })
+            .map(|folder| self.folder_row("fav", folder, cx))
+            .collect();
+        let all: Vec<_> = self
+            .folders
+            .iter()
+            .map(|folder| self.folder_row("all", folder, cx))
+            .collect();
         v_flex()
-            .w(px(220.))
+            .id("folders")
+            .w(px(FOLDER_WIDTH))
             .flex_none()
             .h_full()
-            .p(px(8.))
+            .px(px(8.))
+            .py(px(4.))
             .gap(px(2.))
-            .bg(theme::surface())
-            .border_r_1()
-            .border_color(theme::border())
-            .children(rows)
+            .overflow_y_scrollbar()
+            .child(section("Favorites"))
+            .children(favorites)
+            .child(div().h(px(8.)))
+            .child(section("Folders"))
+            .children(all)
+    }
+
+    fn pill(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.unread_only == unread;
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .text_size(px(13.))
+            .cursor_pointer()
+            .when(active, |pill| {
+                pill.bg(theme::color(BLUE_FILL)).text_color(white())
+            })
+            .when(!active, |pill| {
+                pill.bg(theme::surface_raised())
+                    .hover(|pill| pill.bg(theme::border_strong()))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.unread_only = unread;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn message_row(&self, message: &MailMessageRecord, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = message.id.clone();
+        let active = Some(&message.id) == self.selected.as_ref();
+        let unread = !message.is_read;
+        let sender = sender_name(message);
+        h_flex()
+            .id(ElementId::Name(format!("message-{}", message.id).into()))
+            .relative()
+            .flex_none()
+            .mx(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(10.))
+            .items_start()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::surface_raised()))
+            .hover(|row| row.bg(theme::row_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_message(id.clone(), cx)))
+            .when(unread, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(10.))
+                        .bottom(px(10.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(blue()),
+                )
+            })
+            .child(avatar(&sender, 32.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .when(unread, |name| name.font_weight(FontWeight::BOLD))
+                                    .child(sender),
+                            )
+                            .when(message.has_attachments, |line| {
+                                line.child(ic(IconName::Paperclip, 13., theme::text_muted()))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_muted())
+                                    .child(short_date(message.received_at)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .when(unread, |subject| {
+                                subject.font_weight(FontWeight::SEMIBOLD).text_color(blue())
+                            })
+                            .child(message.subject.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(message.preview.clone()),
+                    ),
+            )
     }
 
     fn list_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -130,82 +452,58 @@ impl MailView {
             .find(|folder| Some(&folder.id) == self.folder.as_ref())
             .map(|folder| folder.name.clone())
             .unwrap_or_default();
-        let rows = self.messages.iter().map(|message| {
-            let id = message.id.clone();
-            let active = Some(&message.id) == self.selected.as_ref();
-            let unread = !message.is_read;
-            let sender = message
-                .from_name
-                .clone()
-                .or_else(|| message.from_address.clone())
-                .unwrap_or_default();
-            v_flex()
-                .id(ElementId::Name(format!("message-{}", message.id).into()))
-                .flex_none()
-                .px(px(14.))
-                .py(px(8.))
-                .gap(px(2.))
-                .border_b_1()
-                .border_color(theme::border())
-                .cursor_pointer()
-                .when(active, |row| row.bg(theme::popup_hover()))
-                .hover(|row| row.bg(theme::row_hover()))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_message(id.clone(), cx)))
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .when(unread, |name| name.font_weight(FontWeight::BOLD))
-                                .child(sender),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_muted())
-                                .child(short_date(message.received_at)),
-                        ),
-                )
-                .child(
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_group = "";
+        for message in self
+            .messages
+            .iter()
+            .filter(|message| !self.unread_only || !message.is_read)
+        {
+            let group = age_group(message.received_at);
+            if group != last_group {
+                last_group = group;
+                rows.push(
                     div()
-                        .truncate()
-                        .when(unread, |subject| subject.font_weight(FontWeight::SEMIBOLD))
-                        .child(message.subject.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
+                        .flex_none()
+                        .px(px(18.))
+                        .pt(px(10.))
+                        .pb(px(4.))
                         .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_muted())
-                        .child(message.preview.clone()),
-                )
-        });
+                        .child(group)
+                        .into_any_element(),
+                );
+            }
+            rows.push(self.message_row(message, cx).into_any_element());
+        }
         v_flex()
-            .w(px(380.))
+            .w(px(LIST_WIDTH))
             .flex_none()
             .h_full()
-            .border_r_1()
-            .border_color(theme::border())
             .child(
-                div()
+                h_flex()
                     .flex_none()
-                    .h(px(44.))
-                    .px(px(14.))
-                    .flex()
+                    .h(px(48.))
+                    .px(px(16.))
+                    .gap(px(8.))
                     .items_center()
-                    .font_weight(FontWeight::BOLD)
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(div().flex_1().child(title))
                     .child(
                         div()
+                            .truncate()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
                             .text_size(px(12.))
-                            .font_weight(FontWeight::NORMAL)
                             .text_color(theme::text_muted())
                             .child(self.status.lock().map(|s| s.clone()).unwrap_or_default()),
-                    ),
+                    )
+                    .child(self.pill("pill-all", "All", false, cx))
+                    .child(self.pill("pill-unread", "Unread", true, cx)),
             )
             .child(
                 v_flex()
@@ -222,56 +520,178 @@ impl MailView {
             .messages
             .iter()
             .find(|message| Some(&message.id) == self.selected.as_ref());
-        let pane = v_flex().flex_1().min_w_0().h_full().p(px(24.)).gap(px(8.));
+        let pane = v_flex().flex_1().min_w_0().h_full();
         let Some(message) = message else {
             return pane
                 .items_center()
                 .justify_center()
+                .gap(px(8.))
                 .text_color(theme::text_muted())
-                .child("Select a message to read it");
+                .child(ic(IconName::Mail, 56., theme::text_faint()))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_soft())
+                        .child("Select an item to read"),
+                )
+                .child("Nothing is selected");
         };
-        let from = match (&message.from_name, &message.from_address) {
-            (Some(name), Some(address)) => format!("{name} <{address}>"),
-            (Some(value), None) | (None, Some(value)) => value.clone(),
-            (None, None) => String::new(),
-        };
-        pane.child(
-            div()
-                .text_size(px(20.))
-                .font_weight(FontWeight::BOLD)
-                .child(message.subject.clone()),
-        )
-        .child(div().text_color(theme::text_soft()).child(from))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_muted())
-                .child(format!(
-                    "To: {} · {}",
-                    message.to_addresses,
-                    long_date(message.received_at)
-                )),
-        )
-        .child(div().h(px(1.)).w_full().bg(theme::border()))
-        .child(div().child(message.preview.clone()))
+        let sender = sender_name(message);
+        let address = message.from_address.clone().unwrap_or_default();
+        pane.p(px(24.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(message.subject.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_start()
+                    .child(avatar(&sender, 40.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(sender))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("<{address}>")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_muted())
+                                    .child(format!("To: {}", message.to_addresses)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(long_date(message.received_at)),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(theme::border()))
+            // ponytail: only the server's preview; the body comes with the on-demand fetch.
+            .child(div().child(message.preview.clone()))
     }
 }
 
 impl Render for MailView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let panes = h_flex()
+            .flex_1()
+            .min_h_0()
+            .mr(px(8.))
+            .mb(px(8.))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(theme::surface())
+            .child(self.folder_pane(cx))
+            .child(div().w(px(1.)).h_full().bg(theme::border()))
+            .child(self.list_pane(cx))
+            .child(div().w(px(1.)).h_full().bg(theme::border()))
+            .child(self.reading_pane());
+        v_flex()
             .size_full()
             .bg(theme::background())
             .text_color(theme::text())
             .text_size(px(14.))
-            .child(self.folder_pane(cx))
-            .child(self.list_pane(cx))
-            .child(self.reading_pane())
+            .child(self.title_bar())
+            .child(
+                h_flex().flex_1().min_h_0().child(self.rail()).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.command_bar())
+                        .child(panes),
+                ),
+            )
+    }
+}
+
+fn avatar(name: &str, size: f32) -> Div {
+    let initials: String = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let hue = name.bytes().fold(0u32, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 360;
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(hsla(hue as f32 / 360., 0.45, 0.36, 1.))
+        .text_color(white())
+        .text_size(px(size * 0.38))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(initials)
+}
+
+fn sender_name(message: &MailMessageRecord) -> String {
+    message
+        .from_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| message.from_address.clone())
+        .unwrap_or_default()
+}
+
+/// Well-known folders by their (English or Italian) display name.
+fn folder_icon(name: &str) -> IconName {
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&["inbox", "posta in arrivo"]) {
+        IconName::Inbox
+    } else if has(&["sent", "inviata"]) {
+        IconName::Send
+    } else if has(&["draft", "bozze"]) {
+        IconName::File
+    } else if has(&["deleted", "eliminata", "trash"]) {
+        IconName::Trash
+    } else if has(&["junk", "indesiderata", "spam"]) {
+        IconName::Ban
+    } else {
+        IconName::Folder
     }
 }
 
 fn local(seconds: i64) -> Option<chrono::DateTime<Local>> {
     Local.timestamp_opt(seconds, 0).single()
+}
+
+/// Section header of the list, as in Outlook.
+fn age_group(seconds: i64) -> &'static str {
+    let Some(time) = local(seconds) else {
+        return "Older";
+    };
+    match (Local::now().date_naive() - time.date_naive()).num_days() {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=6 => "This week",
+        7..=13 => "Last week",
+        _ => "Older",
+    }
 }
 
 /// Time today, day and month otherwise.

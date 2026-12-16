@@ -154,7 +154,13 @@ fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
         id: message.id,
         folder_id: folder_id.to_owned(),
         subject: message.subject.unwrap_or_default(),
-        preview: message.body_preview.unwrap_or_default(),
+        // One line for the list: previews carry line breaks and runs of spaces.
+        preview: message
+            .body_preview
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
         from_name,
         from_address,
         to_addresses: to.join(", "),
@@ -179,6 +185,7 @@ mod tests {
 
     fn message(id: &str, read: bool, at: &str) -> Value {
         json!({"Id": id, "Subject": format!("s {id}"), "IsRead": read, "ReceivedDateTime": at,
+               "BodyPreview": "Hi\r\n\r\n  there ",
                "From": {"EmailAddress": {"Name": "Ann", "Address": "ann@example.test"}},
                "ToRecipients": [{"EmailAddress": {"Address": "me@example.test"}}]})
     }
@@ -288,6 +295,7 @@ mod tests {
         assert_eq!(list[0].id, "b");
         assert_eq!(list[1].from_address.as_deref(), Some("ann@example.test"));
         assert_eq!(list[1].to_addresses, "me@example.test");
+        assert_eq!(list[1].preview, "Hi there");
 
         // Next round: "a" read, "b" deleted, then the empty page.
         fake.on(

@@ -16,20 +16,23 @@ use view::MailView;
 const APP_ID: &str = "rusty-outlook";
 
 fn window_options(cx: &App) -> WindowOptions {
-    WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some("Rusty Outlook".into()),
-            ..Default::default()
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1100.), px(700.)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(760.), px(420.))),
-        app_id: Some(APP_ID.into()),
-        ..Default::default()
+    let mut options = gpui_kit::component::TitleBar::window_options();
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("Rusty Outlook".into());
     }
+    // The frame is drawn by the app; KWin would otherwise stack its own title bar on ours.
+    #[cfg(target_os = "linux")]
+    {
+        options.window_decorations = Some(WindowDecorations::Client);
+    }
+    options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(1280.), px(800.)),
+        cx,
+    )));
+    options.window_min_size = Some(size(px(860.), px(480.)));
+    options.app_id = Some(APP_ID.into());
+    options
 }
 
 /// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
@@ -60,6 +63,11 @@ fn main() {
             gpui_kit::init(cx);
             theme::load_fonts(cx);
             theme::apply(cx);
+            #[cfg(target_os = "linux")]
+            {
+                cx.set_global(gpui_kit::component::WindowCornerRadius(px(10.)));
+                gpui_kit::component::preload_window_controls();
+            }
             cx.set_quit_mode(QuitMode::Explicit);
             let options = window_options(cx);
             let (_, view) = gpui_kit::open_window(options, cx, move |_, cx| {
