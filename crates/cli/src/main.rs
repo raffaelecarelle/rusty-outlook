@@ -29,6 +29,8 @@ enum Command {
     Scopes,
     /// Outlook: mail folders with counts (names and numbers only).
     MailFolders,
+    /// Outlook: send one mail to the mailbox itself, then toggle its read flag. Changes the mailbox.
+    MailSelftest,
     /// Outlook REST GET of a path under /api/v2.0: status and JSON structure only, no values.
     RestGet {
         path: String,
@@ -61,7 +63,11 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
     let started = Instant::now();
     if matches!(
         arguments.command,
-        Command::Scopes | Command::MailFolders | Command::MailInbox | Command::RestGet { .. }
+        Command::Scopes
+            | Command::MailFolders
+            | Command::MailInbox
+            | Command::RestGet { .. }
+            | Command::MailSelftest
     ) {
         let session =
             Session::connect_with(&arguments.endpoint, SessionConfig::for_outlook()).await?;
@@ -71,7 +77,11 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
     }
     let graph = Graph::new(Session::connect(&arguments.endpoint).await?);
     match arguments.command {
-        Command::Scopes | Command::MailFolders | Command::MailInbox | Command::RestGet { .. } => {
+        Command::Scopes
+        | Command::MailFolders
+        | Command::MailInbox
+        | Command::RestGet { .. }
+        | Command::MailSelftest => {
             unreachable!()
         }
         Command::Me => {
@@ -154,6 +164,50 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             for link in ["@odata.nextLink", "@odata.deltaLink"] {
                 println!("{link}: {}", answer.body.get(link).is_some());
             }
+        }
+        Command::MailSelftest => {
+            let mail = graph::OutlookMail::new(session);
+            let subject = format!(
+                "rusty-outlook selftest {}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+            );
+            mail.send(&graph::NewMail {
+                subject: subject.clone(),
+                body: "Automated self-test of rusty-outlook. Safe to delete.".into(),
+                html: false,
+                to: vec![mail.my_address().await?],
+                cc: vec![],
+                save_to_sent: false,
+            })
+            .await?;
+            println!("send: accepted");
+            let mut found = None;
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let page = mail.messages("inbox", 10).await?;
+                found = page
+                    .items
+                    .into_iter()
+                    .find(|m| m.subject.as_deref() == Some(subject.as_str()));
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some(message) = found else {
+                println!("send: message did not arrive within 60 s");
+                return Ok(());
+            };
+            println!("arrived, unread: {}", message.is_read == Some(false));
+            for read in [true, false, true] {
+                mail.mark_read(&message.id, read).await?;
+                let now = mail.message(&message.id).await?.is_read;
+                println!("mark_read({read}) -> server says {now:?}");
+            }
+            println!(
+                "test message left in the inbox, subject starts with 'rusty-outlook selftest'"
+            );
         }
         Command::MailFolders => {
             for folder in graph::OutlookMail::new(session).folders().await? {

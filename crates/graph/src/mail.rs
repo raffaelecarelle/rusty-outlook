@@ -6,7 +6,7 @@
 //! with `teams-probe scopes` and `mail-folders`). Property names are PascalCase.
 //!
 //! Verified against a real mailbox: folder list, message page, message body, delta with
-//! `Prefer: odata.track-changes`. Not verified: the shape of a delta deletion, `mark_read`, `send`.
+//! `Prefer: odata.track-changes`, `send`, `mark_read`. Not verified: the shape of a delta deletion.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -243,6 +243,23 @@ impl OutlookMail {
         MailPage::parse(answer.body)
     }
 
+    /// The mailbox's own address.
+    pub async fn my_address(&self) -> Result<String> {
+        let answer = self
+            .session
+            .request(
+                Method::Get,
+                &format!("{API}/me"),
+                &Scope::new(RESOURCE, READ_SCOPE),
+                None,
+            )
+            .await?;
+        answer.body["EmailAddress"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Decode("no EmailAddress in /me".into()))
+    }
+
     pub async fn folders(&self) -> Result<Vec<MailFolder>> {
         let mut page: MailPage<MailFolder> = self.get_page(&folders_url(), None).await?;
         let mut items = std::mem::take(&mut page.items);
@@ -283,7 +300,6 @@ impl OutlookMail {
         Ok(serde_json::from_value(answer.body)?)
     }
 
-    /// Not verified against a real mailbox.
     pub async fn mark_read(&self, id: &str, read: bool) -> Result<()> {
         self.session
             .request(
@@ -296,7 +312,7 @@ impl OutlookMail {
         Ok(())
     }
 
-    /// Not verified against a real mailbox.
+    /// Verified: the mail arrives (`SaveToSentItems` false keeps it out of Sent Items).
     pub async fn send(&self, mail: &NewMail) -> Result<()> {
         self.session
             .request(
