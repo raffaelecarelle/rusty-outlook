@@ -26,8 +26,8 @@ pub use files::{
 };
 pub use library::DriveEntry;
 pub use mail::{
-    MAIL_PAGE_SIZE, MailAddress, MailBody, MailFolder, MailMessage, MailRecipient, NewMail,
-    send_mail_body,
+    MAIL_PAGE_SIZE, MailAddress, MailBody, MailFolder, MailMessage, MailPage, MailRecipient,
+    NewMail, OutlookMail, send_mail_body,
 };
 pub use mailbox::{MailboxWorkingHours, parse_working_hours, working_hours_body};
 pub use models::{

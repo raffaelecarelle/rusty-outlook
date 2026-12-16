@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use graph::Graph;
-use session::{DEFAULT_ENDPOINT, Session};
+use session::{App, DEFAULT_ENDPOINT, Session, SessionConfig, UNSEAL_SCRIPT};
 
 type BoxedResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -25,6 +25,19 @@ struct Arguments {
 #[derive(Subcommand)]
 enum Command {
     Me,
+    /// Outlook: access tokens in the Outlook web page's cache (scopes only, never the token).
+    Scopes,
+    /// Outlook: mail folders with counts (names and numbers only).
+    MailFolders,
+    /// Outlook REST GET of a path under /api/v2.0: status and JSON structure only, no values.
+    RestGet {
+        path: String,
+        /// Extra `Prefer` header, e.g. odata.track-changes.
+        #[arg(long)]
+        prefer: Option<String>,
+    },
+    /// Outlook: size of the first inbox page (counts only, no subjects).
+    MailInbox,
     Chats {
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -46,8 +59,21 @@ enum Command {
 
 async fn run(arguments: Arguments) -> BoxedResult<()> {
     let started = Instant::now();
+    if matches!(
+        arguments.command,
+        Command::Scopes | Command::MailFolders | Command::MailInbox | Command::RestGet { .. }
+    ) {
+        let session =
+            Session::connect_with(&arguments.endpoint, SessionConfig::for_outlook()).await?;
+        outlook_command(arguments.command, session).await?;
+        eprintln!("done in {} ms", started.elapsed().as_millis());
+        return Ok(());
+    }
     let graph = Graph::new(Session::connect(&arguments.endpoint).await?);
     match arguments.command {
+        Command::Scopes | Command::MailFolders | Command::MailInbox | Command::RestGet { .. } => {
+            unreachable!()
+        }
         Command::Me => {
             let me = graph.me().await?;
             println!("{} ({})", me.display_name.as_deref().unwrap_or("?"), me.id);
@@ -73,6 +99,87 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         Command::Open { title, database } => cache_commands::open(graph, database, &title).await?,
     }
     eprintln!("done in {} ms", started.elapsed().as_millis());
+    Ok(())
+}
+
+async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> {
+    match command {
+        Command::Scopes => {
+            let script = include_str!("../assets/scopes.js").replace("__UNSEAL__", UNSEAL_SCRIPT);
+            let answer = session
+                .run_page_script(App::Outlook, &script, &serde_json::json!({}))
+                .await?;
+            println!("sealed entries: {}", answer["sealed"]);
+            let mut lines: Vec<String> = answer["tokens"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|token| {
+                    format!(
+                        "{}  {}",
+                        token["clientId"].as_str().unwrap_or("?"),
+                        token["target"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            lines.sort();
+            lines.dedup();
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Command::RestGet { path, prefer } => {
+            let mut request =
+                session::Request::get(format!("https://outlook.office.com/api/v2.0{path}"));
+            if let Some(prefer) = prefer {
+                request.headers.push(("Prefer".to_owned(), prefer));
+            }
+            let scope = session::Scope::new("https://outlook.office.com", "Mail.ReadWrite");
+            let answer = session.send(request, &scope).await?;
+            let keys = |value: &serde_json::Value| {
+                value
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default()
+            };
+            println!("status {}", answer.status);
+            println!("top-level keys: {}", keys(&answer.body));
+            if let Some(items) = answer.body["value"].as_array() {
+                println!("items: {}", items.len());
+                if let Some(first) = items.first() {
+                    println!("first item keys: {}", keys(first));
+                }
+            }
+            for link in ["@odata.nextLink", "@odata.deltaLink"] {
+                println!("{link}: {}", answer.body.get(link).is_some());
+            }
+        }
+        Command::MailFolders => {
+            for folder in graph::OutlookMail::new(session).folders().await? {
+                println!(
+                    "{:<24} unread {:>5} total {:>6}",
+                    folder.display_name, folder.unread_item_count, folder.total_item_count
+                );
+            }
+        }
+        Command::MailInbox => {
+            let page = graph::OutlookMail::new(session)
+                .messages("inbox", 50)
+                .await?;
+            let unread = page
+                .items
+                .iter()
+                .filter(|m| m.is_read == Some(false))
+                .count();
+            println!(
+                "first page: {} messages, {unread} unread, more pages: {}",
+                page.items.len(),
+                page.next_link.is_some()
+            );
+        }
+        _ => unreachable!(),
+    }
     Ok(())
 }
 
