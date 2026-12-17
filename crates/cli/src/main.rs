@@ -136,6 +136,8 @@ enum Command {
     },
     /// Outlook: size of the first inbox page (counts only, no subjects).
     MailInbox,
+    /// Outlook: how the images in the newest inbox messages are referenced (counts only).
+    MailImageCheck,
     Chats {
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -162,6 +164,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         Command::Scopes
             | Command::MailFolders
             | Command::MailInbox
+            | Command::MailImageCheck
             | Command::RestGet { .. }
             | Command::MailSelftest
             | Command::MailDraftCheck
@@ -191,6 +194,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         Command::Scopes
         | Command::MailFolders
         | Command::MailInbox
+        | Command::MailImageCheck
         | Command::RestGet { .. }
         | Command::MailSelftest
         | Command::MailDraftCheck
@@ -1716,6 +1720,62 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 "first page: {} messages, {unread} unread, more pages: {}",
                 page.items.len(),
                 page.next_link.is_some()
+            );
+        }
+        Command::MailImageCheck => {
+            let mail = graph::OutlookMail::new(session);
+            let page = mail.messages("inbox", 30).await?;
+            let (mut html, mut with_images) = (0, 0);
+            // cid (picture sent along), https, http, data, anything else
+            let mut kinds = [0usize; 5];
+            let mut inline_files = 0;
+            for item in &page.items {
+                let message = mail.message(&item.id).await?;
+                let Some(body) = message.body else { continue };
+                if !body.content_type.eq_ignore_ascii_case("html") {
+                    continue;
+                }
+                html += 1;
+                let lower = body.content.to_lowercase();
+                let mut found = false;
+                for tag in lower.split("<img").skip(1) {
+                    found = true;
+                    let tag = tag.split('>').next().unwrap_or_default();
+                    let src = tag.split("src=").nth(1).unwrap_or_default();
+                    let src = src.trim_start_matches(['"', '\'']);
+                    let at = if src.starts_with("cid:") {
+                        0
+                    } else if src.starts_with("https://") {
+                        1
+                    } else if src.starts_with("http://") {
+                        2
+                    } else if src.starts_with("data:") {
+                        3
+                    } else {
+                        4
+                    };
+                    kinds[at] += 1;
+                }
+                if found {
+                    with_images += 1;
+                    if message.has_attachments == Some(true) {
+                        inline_files += mail
+                            .attachments(&item.id)
+                            .await?
+                            .iter()
+                            .filter(|file| file.is_inline)
+                            .count();
+                    }
+                }
+            }
+            println!(
+                "{} messages, {html} html, {with_images} with <img>; img src: cid {}, https {}, http {}, data {}, other {}; inline attachments {inline_files}",
+                page.items.len(),
+                kinds[0],
+                kinds[1],
+                kinds[2],
+                kinds[3],
+                kinds[4]
             );
         }
         _ => unreachable!(),

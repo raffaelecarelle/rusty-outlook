@@ -1,6 +1,8 @@
 //! Message body as plain text, and for HTML mail a cleaned copy to show with its formatting.
-//! Remote HTML is never rendered as it comes: no images, no styles, no scripts, no links
-//! that load anything.
+//! Remote HTML is never rendered as it comes: no styles, no scripts, no links that load
+//! anything, and a picture only as a data URL that `images` fetched.
+
+use std::collections::HashMap;
 
 use scraper::{ElementRef, Html, Node};
 
@@ -60,14 +62,19 @@ const KEEP: &[&str] = &[
 ];
 /// Tags dropped together with everything inside: nothing here may load or run.
 const DROP: &[&str] = &[
-    "head", "script", "style", "title", "meta", "link", "img", "svg", "iframe", "object", "embed",
-    "form", "button", "input", "select", "textarea", "video", "audio", "canvas", "noscript", "map",
-    "area", "base",
+    "head", "script", "style", "title", "meta", "link", "svg", "iframe", "object", "embed", "form",
+    "button", "input", "select", "textarea", "video", "audio", "canvas", "noscript", "map", "area",
+    "base",
 ];
 
 /// The HTML of an HTML message reduced to formatting only: structure, bold, italic, lists,
-/// tables and links to web or mail addresses. `None` for a plain-text message.
-pub fn to_rich(content_type: &str, content: &str) -> Option<String> {
+/// tables and links to web or mail addresses. `None` for a plain-text message. A picture stays
+/// only when `images` has its `src` (see `image_sources`), as that data URL.
+pub fn to_rich(
+    content_type: &str,
+    content: &str,
+    images: &HashMap<String, String>,
+) -> Option<String> {
     if !content_type.eq_ignore_ascii_case("html") || content.len() > RICH_LIMIT {
         return None;
     }
@@ -75,7 +82,7 @@ pub fn to_rich(content_type: &str, content: &str) -> Option<String> {
     let mut out = String::new();
     for child in document.root_element().children() {
         if let Some(element) = ElementRef::wrap(child) {
-            clean(element, false, &mut out);
+            clean(element, false, images, &mut out);
         }
     }
     Some(out)
@@ -110,12 +117,87 @@ fn escape(text: &str, out: &mut String) {
     }
 }
 
+fn holds_blocks(element: ElementRef) -> bool {
+    element
+        .descendants()
+        .skip(1)
+        .filter_map(ElementRef::wrap)
+        .any(|e| {
+            matches!(
+                e.value().name(),
+                "table"
+                    | "div"
+                    | "p"
+                    | "ul"
+                    | "ol"
+                    | "blockquote"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+            )
+        })
+}
+
+/// The `src` of the pictures worth fetching: `cid:` (sent along with the mail) and `https:`.
+/// At most 12, and not the 1-pixel ones that only tell the sender the mail was opened.
+pub fn image_sources(content_type: &str, content: &str) -> Vec<String> {
+    if !content_type.eq_ignore_ascii_case("html") || content.len() > RICH_LIMIT {
+        return Vec::new();
+    }
+    let document = Html::parse_document(content);
+    let mut found: Vec<String> = Vec::new();
+    for element in document
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+    {
+        let value = element.value();
+        if value.name() != "img" || hidden(element) {
+            continue;
+        }
+        let tiny = ["width", "height"].iter().any(|key| {
+            value
+                .attr(key)
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .is_some_and(|n| n <= 2)
+        });
+        let src = value.attr("src").unwrap_or_default().trim();
+        let lower = src.to_lowercase();
+        if !tiny
+            && (lower.starts_with("cid:") || lower.starts_with("https://"))
+            && !found.iter().any(|f| f == src)
+        {
+            found.push(src.to_owned());
+        }
+    }
+    found.truncate(12);
+    found
+}
+
 /// `flat`: inside a table made for layout (a signature), whose cells run on as text; the
 /// renderer's table would make a header of the first row and drop the line breaks. A table with
 /// header cells is data and stays a table.
-fn clean(element: ElementRef, flat: bool, out: &mut String) {
+fn clean(element: ElementRef, flat: bool, images: &HashMap<String, String>, out: &mut String) {
     let mut name = element.value().name();
     if DROP.contains(&name) || hidden(element) {
+        return;
+    }
+    if name == "img" {
+        let value = element.value();
+        if let Some(url) = value.attr("src").and_then(|src| images.get(src.trim())) {
+            out.push_str("<img src=\"");
+            out.push_str(url);
+            out.push('"');
+            for key in ["width", "height"] {
+                if let Some(n) = value.attr(key).and_then(|v| v.trim().parse::<u16>().ok()) {
+                    out.push_str(&format!(" {key}=\"{n}\""));
+                }
+            }
+            out.push('>');
+        }
         return;
     }
     let flat = match name {
@@ -130,6 +212,9 @@ fn clean(element: ElementRef, flat: bool, out: &mut String) {
         match name {
             "table" | "thead" | "tbody" | "tfoot" => name = "",
             "tr" => name = "div",
+            // A cell holding blocks (a nested table, a paragraph) is a block; a cell of text
+            // and line breaks runs on after its neighbour.
+            "td" | "th" if holds_blocks(element) => name = "div",
             "td" | "th" => {
                 name = "span";
                 end = " \u{a0}\u{a0}";
@@ -166,7 +251,7 @@ fn clean(element: ElementRef, flat: bool, out: &mut String) {
             Node::Text(text) => escape(text, out),
             Node::Element(_) => {
                 if let Some(child) = ElementRef::wrap(child) {
-                    clean(child, flat, out);
+                    clean(child, flat, images, out);
                 }
             }
             _ => {}
@@ -252,7 +337,38 @@ fn tidy(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{to_rich, to_text};
+    use std::collections::HashMap;
+
+    use super::{image_sources, to_rich, to_text};
+
+    #[test]
+    fn a_picture_stays_only_as_a_fetched_data_url() {
+        let html = "<p>a</p><img src=\"cid:logo@1\" width=\"120\" height=\"30\">\
+            <img src=\"https://t.example/pixel.gif\" width=\"1\" height=\"1\">\
+            <img src=\"https://x.example/big.png\"><img src=\"http://plain.example/a.png\">\
+            <img src=\"data:image/png;base64,AAAA\">";
+        assert_eq!(
+            image_sources("HTML", html),
+            ["cid:logo@1", "https://x.example/big.png"]
+        );
+        let mut images = HashMap::new();
+        images.insert(
+            "cid:logo@1".to_owned(),
+            "data:image/png;base64,QQ==".to_owned(),
+        );
+        let rich = to_rich("HTML", html, &images).unwrap();
+        assert!(
+            rich.contains("<img src=\"data:image/png;base64,QQ==\" width=\"120\" height=\"30\">")
+        );
+        assert_eq!(rich.matches("<img").count(), 1, "{rich}");
+    }
+
+    #[test]
+    fn a_layout_cell_with_blocks_is_a_block() {
+        let html = "<table><tr><td><table><tr><td>one</td></tr><tr><td>two</td></tr></table></td></tr></table>";
+        let rich = to_rich("HTML", html, &HashMap::new()).unwrap();
+        assert!(rich.contains("<div><div><div><span>one"), "{rich}");
+    }
 
     #[test]
     fn rich_keeps_formatting_and_drops_anything_that_loads() {
@@ -263,7 +379,7 @@ mod tests {
             <script>alert(1)</script><o:p>kept</o:p>\
             <table><tr><th colspan=\"2\">cell</th></tr></table>\
             <table><tr><td>a<br>b</td><td>c</td></tr></table></body></html>";
-        let rich = to_rich("HTML", html).unwrap();
+        let rich = to_rich("HTML", html, &HashMap::new()).unwrap();
         assert!(rich.contains("<b>there</b>"));
         assert!(rich.contains("<a href=\"https://a.example/x?a=1&amp;b=2\">link</a>"));
         assert!(rich.contains("<a>bad</a>"));
@@ -282,7 +398,7 @@ mod tests {
         ] {
             assert!(!rich.contains(gone), "{gone} in {rich}");
         }
-        assert_eq!(to_rich("Text", "<b>x</b>"), None);
+        assert_eq!(to_rich("Text", "<b>x</b>", &HashMap::new()), None);
     }
 
     #[test]

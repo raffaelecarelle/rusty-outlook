@@ -4933,12 +4933,14 @@ name = "mail-app"
 version = "0.10.1"
 dependencies = [
  "app-base",
+ "base64 0.22.1",
  "browser",
  "chrono",
  "directories",
  "gpui-kit",
  "graph",
  "mail-sync",
+ "reqwest",
  "scraper",
  "serde_json",
  "session",

@@ -197,6 +197,9 @@ pub struct MailAttachment {
     /// Shown inside the body (a picture in a signature), not as a file.
     #[serde(default)]
     pub is_inline: bool,
+    /// What a `cid:` picture in the HTML body points at.
+    #[serde(default)]
+    pub content_id: Option<String>,
     /// `#Microsoft.OutlookServices.FileAttachment`, or an item or a reference attachment.
     #[serde(default, rename = "@odata.type")]
     pub kind: Option<String>,
@@ -294,7 +297,7 @@ pub(crate) fn move_url(id: &str) -> String {
 
 pub(crate) fn attachments_url(message: &str) -> String {
     format!(
-        "{}/attachments?$select=Id,Name,ContentType,Size,IsInline",
+        "{}/attachments?$select=Id,Name,ContentType,Size,IsInline,ContentId",
         message_url(message)
     )
 }
@@ -860,12 +863,13 @@ mod tests {
              "Name": "plan.pdf", "ContentType": "application/pdf", "Size": 2048, "IsInline": false},
             {"@odata.type": "#Microsoft.OutlookServices.ItemAttachment", "Id": "a2",
              "Name": "Forwarded mail", "Size": 10, "IsInline": false},
-            {"Id": "a3", "Name": "logo.png", "IsInline": true}
+            {"Id": "a3", "Name": "logo.png", "IsInline": true, "ContentId": "logo@1"}
         ]}))
         .unwrap();
         let files: Vec<_> = page.items.iter().map(MailAttachment::is_file).collect();
         assert_eq!(files, [true, false, true]);
         assert_eq!((page.items[0].size, page.items[2].is_inline), (2048, true));
+        assert_eq!(page.items[2].content_id.as_deref(), Some("logo@1"));
         assert_eq!(
             attachment_url("m/1", "a=="),
             format!(

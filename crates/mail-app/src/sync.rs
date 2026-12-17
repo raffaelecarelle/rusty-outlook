@@ -14,7 +14,7 @@ use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
-use crate::{attachment, body};
+use crate::{attachment, body, images};
 
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
@@ -659,28 +659,53 @@ async fn serve(
         }
         let outcome = match mail.message(&id).await {
             Ok(message) => {
-                // Before the body, so one redraw shows both.
-                if message.has_attachments == Some(true) {
+                let html = message
+                    .body
+                    .as_ref()
+                    .map_or(String::new(), |body| body.content.clone());
+                let kind = message
+                    .body
+                    .as_ref()
+                    .map_or(String::new(), |body| body.content_type.clone());
+                let wanted = body::image_sources(&kind, &html);
+                // Pictures sent along are attachments the server does not count in
+                // `HasAttachments`, so a `cid:` picture asks for the list too.
+                let listed = if message.has_attachments == Some(true)
+                    || wanted
+                        .iter()
+                        .any(|src| src.to_lowercase().starts_with("cid:"))
+                {
                     match mail.attachments(&id).await {
-                        Ok(list) => {
-                            let files = list
-                                .into_iter()
-                                .filter(|file| file.is_file() && !file.is_inline)
-                                .collect();
-                            if let Ok(mut attachments) = attachments.lock() {
-                                attachments.insert(id.clone(), files);
-                            }
-                        }
+                        Ok(list) => list,
                         Err(error) => {
-                            say(status, format!("Could not list the attachments: {error}"))
+                            say(status, format!("Could not list the attachments: {error}"));
+                            Vec::new()
                         }
                     }
+                } else {
+                    Vec::new()
+                };
+                // Before the body, so one redraw shows both.
+                if message.has_attachments == Some(true) {
+                    let files = listed
+                        .iter()
+                        .filter(|file| file.is_file() && !file.is_inline)
+                        .cloned()
+                        .collect();
+                    if let Ok(mut attachments) = attachments.lock() {
+                        attachments.insert(id.clone(), files);
+                    }
                 }
+                let images = if wanted.is_empty() {
+                    Default::default()
+                } else {
+                    images::load(mail, &id, &wanted, &listed).await
+                };
                 Ok(message
                     .body
                     .map(|body| Body {
                         text: body::to_text(&body.content_type, &body.content),
-                        html: body::to_rich(&body.content_type, &body.content),
+                        html: body::to_rich(&body.content_type, &body.content, &images),
                     })
                     .unwrap_or_default())
             }

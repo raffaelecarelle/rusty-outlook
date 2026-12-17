@@ -7,6 +7,7 @@ mod body;
 mod calendar;
 mod compose;
 mod demo;
+mod images;
 mod login;
 mod notify;
 mod people;
