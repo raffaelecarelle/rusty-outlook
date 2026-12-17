@@ -128,3 +128,12 @@ Ogni prova va approvata prima di toccare la casella; dopo ognuna si chiude il br
 7. **Notifiche**: arriva una mail di prova nella Inbox mentre è aperta un'altra cartella; l'interruttore spento non avvisa.
 8. **Accesso**: "Try again" dopo un accesso fallito (per esempio chiudendo la finestra del login).
 9. **Già in sospeso da prima**: Tentative/Decline con avviso all'organizzatore, modifica o eliminazione con invitati veri, inviti ricevuti, eventi in altro fuso, nascondere tutti i calendari, form "New event" scritto a mano nell'app, più di 100 contatti, contatti con più telefoni o indirizzi, "New message" da People, invitare persone vere, cambi di flag via delta.
+
+### Esito delle prove dal vivo (17 dic 2026)
+
+- **Prova 1, sola lettura**: il token ha lo scope `People.Read` (`/me/people` risponde con 25 risultati); la ricerca sul server segue 5 pagine (250 risultati in circa 3 s); la vista Mese mostra gli eventi veri, con gli annullati barrati. Non provati con dati reali: vista Giorno e "Show more". Osservato: il calendario resta su "Loading…" per circa 20 s all'avvio, finché non finisce il primo giro della Inbox (ipotesi non confermata: le notifiche sincronizzano la Inbox già al primo giro).
+- **Prova 2, scrittura sul calendario** (`teams-probe calendar-features-check`, solo eventi di prova senza invitati, tutto cancellato a fine prova):
+  - evento di tutto il giorno: creato col nome di zona IANA, flag e durata (24 h) corretti. **Trovato un errore dell'app**: il server restituisce le date di un evento di tutto il giorno come mezzanotte UTC, e l'app le convertiva in ora locale, spostando l'evento al giorno prima per chi sta a ovest di Greenwich. Corretto (`e6701874`) con un test in due fusi;
+  - evento con promemoria: `IsReminderOn` e `ReminderMinutesBeforeStart` tornano come inviati; lo spostamento con solo Start/End funziona e lascia intatti titolo, luogo e testo; la sostituzione della descrizione funziona;
+  - serie settimanale di tre: il JSON `Recurrence` è accettato, le occorrenze sono 3 e tutte con promemoria; eliminare una occorrenza ne lascia 2; eliminare l'id della serie la cancella intera.
+- **Non provato di proposito**: scrivere nei calendari dei gruppi o condivisi, perché l'evento sarebbe visibile ad altre persone.

@@ -63,6 +63,10 @@ enum Command {
     /// whole series. Reads each back, deletes everything at the end whatever the checks say.
     /// Prints booleans and counts only.
     CalendarFeaturesCheck,
+    /// Outlook: makes a test contact, a test folder and a test draft in the mailbox (nothing goes
+    /// out and nobody else sees them), changes and reads each back, sets a category on the draft,
+    /// then deletes all three. Prints booleans and counts only.
+    OrganizeCheck,
     /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
     /// status codes, never names or addresses.
@@ -152,6 +156,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::ContactsList
             | Command::PeopleSearch { .. }
             | Command::CalendarFeaturesCheck
+            | Command::OrganizeCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -178,6 +183,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::ContactsList
         | Command::PeopleSearch { .. }
         | Command::CalendarFeaturesCheck
+        | Command::OrganizeCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -1101,6 +1107,149 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     Ok(()) => println!("cleanup: deleted a leftover"),
                     Err(error) => println!("cleanup: could not delete a leftover: {error}"),
                 }
+            }
+            checks?;
+        }
+        Command::OrganizeCheck => {
+            let mail = graph::OutlookMail::new(session);
+            let wait = || tokio::time::sleep(std::time::Duration::from_secs(4));
+            let mut contact_id = None;
+            let mut folder_id = None;
+            let mut draft_id = None;
+            let checks = async {
+                // Contacts.
+                let mut new = graph::NewContact {
+                    name: "rusty-outlook selftest contact".into(),
+                    company: "Selftest Ltd".into(),
+                    job_title: "Tester".into(),
+                    emails: vec!["selftest.contact@example.test".into()],
+                    work_phones: vec!["+39 02 000 0001".into()],
+                    mobile_phone: "+39 333 000 0001".into(),
+                    home_phones: Vec::new(),
+                };
+                let id = mail.create_contact(&new).await?;
+                contact_id = Some(id.clone());
+                println!("contact: created, id given: {}", !id.is_empty());
+                wait().await;
+                let (list, _) = mail.contacts().await?;
+                let found = list.iter().find(|c| c.id == id);
+                println!("contact: in the list: {}", found.is_some());
+                println!(
+                    "contact: fields kept: {}",
+                    found.is_some_and(|c| c.company == "Selftest Ltd"
+                        && c.job_title == "Tester"
+                        && c.emails == ["selftest.contact@example.test"]
+                        && c.phones.len() == 2)
+                );
+                new.name = "rusty-outlook selftest contact changed".into();
+                new.mobile_phone = String::new();
+                new.job_title = String::new();
+                mail.update_contact(&id, &new).await?;
+                println!("contact: updated");
+                wait().await;
+                let (list, _) = mail.contacts().await?;
+                let found = list.iter().find(|c| c.id == id);
+                println!(
+                    "contact: name changed, mobile and job title cleared: {}",
+                    found.is_some_and(|c| c.name.ends_with("changed")
+                        && c.job_title.is_empty()
+                        && c.phones.len() == 1)
+                );
+                mail.delete_contact(&id).await?;
+                contact_id = None;
+                wait().await;
+                let (list, _) = mail.contacts().await?;
+                println!("contact: gone: {}", !list.iter().any(|c| c.id == id));
+
+                // Folders.
+                let id = mail
+                    .create_folder("rusty-outlook selftest folder", None)
+                    .await?;
+                folder_id = Some(id.clone());
+                println!("folder: created, id given: {}", !id.is_empty());
+                let folders = mail.folders().await?;
+                println!(
+                    "folder: in the list: {}",
+                    folders
+                        .iter()
+                        .any(|f| f.id == id && f.display_name == "rusty-outlook selftest folder")
+                );
+                mail.rename_folder(&id, "rusty-outlook selftest folder renamed")
+                    .await?;
+                let folders = mail.folders().await?;
+                println!(
+                    "folder: renamed: {}",
+                    folders
+                        .iter()
+                        .any(|f| f.id == id && f.display_name.ends_with("renamed"))
+                );
+                // The server's own folders are refused.
+                let inbox = mail.inbox_id().await?;
+                println!(
+                    "folder: the Inbox refuses a rename: {}",
+                    mail.rename_folder(&inbox, "x").await.is_err()
+                );
+                println!(
+                    "folder: the Inbox refuses a delete: {}",
+                    mail.delete_folder(&inbox).await.is_err()
+                );
+                mail.delete_folder(&id).await?;
+                folder_id = None;
+                let folders = mail.folders().await?;
+                println!("folder: gone: {}", !folders.iter().any(|f| f.id == id));
+
+                // Categories on a draft.
+                let master = mail.master_categories().await?;
+                println!("categories: set up by the owner: {}", master.len());
+                let me = mail.my_address().await?;
+                let draft = graph::NewMail {
+                    subject: "rusty-outlook selftest categories".into(),
+                    body: "Safe to delete.".into(),
+                    html: false,
+                    to: vec![me],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    attachments: Vec::new(),
+                    thread: None,
+                    draft_id: None,
+                    save_to_sent: true,
+                };
+                let id = mail.save_draft(&draft).await?;
+                draft_id = Some(id.clone());
+                let names: Vec<String> = master
+                    .iter()
+                    .take(1)
+                    .cloned()
+                    .chain(["Selftest".to_owned()])
+                    .collect();
+                mail.set_categories(&id, &names).await?;
+                wait().await;
+                let back = mail.message(&id).await?;
+                println!(
+                    "categories: set and read back: {}",
+                    back.categories == names
+                );
+                mail.set_categories(&id, &[]).await?;
+                wait().await;
+                let back = mail.message(&id).await?;
+                println!("categories: cleared: {}", back.categories.is_empty());
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+            .await;
+            if let Some(id) = contact_id {
+                println!(
+                    "cleanup: contact {}",
+                    mail.delete_contact(&id).await.is_ok()
+                );
+            }
+            if let Some(id) = folder_id {
+                println!("cleanup: folder {}", mail.delete_folder(&id).await.is_ok());
+            }
+            if let Some(id) = draft_id {
+                println!(
+                    "cleanup: draft {}",
+                    mail.move_to(&id, "DeletedItems").await.is_ok()
+                );
             }
             checks?;
         }
