@@ -52,6 +52,10 @@ enum Command {
         /// default one. Calendars of other people are shared: the event shows to them for a moment.
         #[arg(long)]
         calendar: Option<usize>,
+        /// Also invite the mailbox itself as a guest, then remove it again. The server mails the
+        /// invitation and the cancellation to the mailbox, nobody else.
+        #[arg(long)]
+        guests: bool,
     },
     /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
@@ -670,7 +674,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 }
             }
         }
-        Command::CalendarCreateCheck { calendar } => {
+        Command::CalendarCreateCheck { calendar, guests } => {
             use chrono::{Datelike, Duration, TimeZone};
 
             let mail = graph::OutlookMail::new(session);
@@ -742,7 +746,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     attendees: Vec::new(),
                     body: String::new(),
                 };
-                mail.update_event(&id, &changed).await?;
+                mail.update_event(&id, &changed, None).await?;
                 println!("updated: ok");
                 let back = mail.event(&id).await?;
                 println!(
@@ -765,6 +769,30 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                         .as_ref()
                         .is_some_and(|b| b.content.contains("Safe to delete"))
                 );
+                if guests {
+                    let me = mail.my_address().await?;
+                    let guest = |kind: &str| graph::Guest {
+                        address: me.clone(),
+                        kind: kind.into(),
+                    };
+                    mail.update_event(&id, &changed, Some(&[guest("Optional")]))
+                        .await?;
+                    let back = mail.event(&id).await?;
+                    println!("guest added: {}", back.attendees.len() == 1);
+                    println!(
+                        "guest kind kept: {}",
+                        back.attendees
+                            .first()
+                            .is_some_and(|a| a.kind.as_deref() == Some("Optional"))
+                    );
+                    println!(
+                        "title kept after the list: {}",
+                        back.subject.as_deref() == Some(changed.subject.as_str())
+                    );
+                    mail.update_event(&id, &changed, Some(&[])).await?;
+                    let back = mail.event(&id).await?;
+                    println!("guest removed: {}", back.attendees.is_empty());
+                }
                 let week = mail
                     .events_in(
                         &source,

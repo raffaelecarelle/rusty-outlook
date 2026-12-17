@@ -95,7 +95,8 @@ pub enum Request {
     /// Delete this event; the answer lands in the `Calendar` as `Deleted`.
     DeleteEvent(String),
     /// Change the title, times and place of this event; the answer lands as `Updated`.
-    UpdateEvent(String, NewEvent),
+    /// The guest list goes too when it is `Some`.
+    UpdateEvent(String, NewEvent, Option<Vec<graph::Guest>>),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -251,7 +252,7 @@ async fn serve(
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
                 Request::CreateEvent(event, source) => wanted_created.push((event, source)),
                 Request::DeleteEvent(id) => wanted_deleted.push(id),
-                Request::UpdateEvent(id, event) => wanted_updated.push((id, event)),
+                Request::UpdateEvent(id, event, guests) => wanted_updated.push((id, event, guests)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -351,9 +352,9 @@ async fn serve(
                 calendar.push(CalendarAnswer::Week(from, result));
             }
         }
-        for (id, event) in wanted_updated {
+        for (id, event, guests) in wanted_updated {
             let result = mail
-                .update_event(&id, &event)
+                .update_event(&id, &event, guests.as_deref())
                 .await
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {

@@ -4,7 +4,7 @@ use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
     Utc,
 };
-use graph::{CalendarCatalog, CalendarEvent, CalendarSource, EventDetail, NewEvent};
+use graph::{CalendarCatalog, CalendarEvent, CalendarSource, EventDetail, Guest, NewEvent};
 
 /// How an event shows on the calendar of its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +189,10 @@ pub fn sources(entries: &[Entry]) -> Vec<(usize, CalendarSource)> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invitee {
     pub name: String,
+    /// Empty when the server gave none.
+    pub address: String,
+    /// What the server calls the guest: `Required`, `Optional` or `Resource`.
+    pub kind: String,
     pub response: &'static str,
     pub optional: bool,
 }
@@ -255,6 +259,8 @@ impl Detail {
                 .iter()
                 .map(|attendee| Invitee {
                     name: name(&attendee.email_address),
+                    address: attendee.email_address.address.clone().unwrap_or_default(),
+                    kind: attendee.kind.clone().unwrap_or_else(|| "Required".into()),
                     response: response_word(
                         attendee
                             .status
@@ -354,6 +360,38 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         attendees: crate::compose::optional_recipients(form.attendees)?,
         body: form.body.trim().to_owned(),
     })
+}
+
+/// The guest list to send after an edit: `None` when `now` holds the same addresses as `before`
+/// (nothing to say to anyone), else `now` with each kept guest's kind and a new one `Required`.
+pub fn guest_changes(before: &[Guest], now: &[String]) -> Option<Vec<Guest>> {
+    let key = |address: &str| address.trim().to_lowercase();
+    let mut was: Vec<String> = before.iter().map(|guest| key(&guest.address)).collect();
+    let mut is: Vec<String> = now.iter().map(|address| key(address)).collect();
+    was.sort();
+    was.dedup();
+    is.sort();
+    is.dedup();
+    if was == is {
+        return None;
+    }
+    let mut seen = Vec::new();
+    let mut list = Vec::new();
+    for address in now {
+        if seen.contains(&key(address)) {
+            continue;
+        }
+        seen.push(key(address));
+        let kind = before
+            .iter()
+            .find(|guest| key(&guest.address) == key(address))
+            .map_or("Required", |guest| guest.kind.as_str());
+        list.push(Guest {
+            address: address.trim().to_owned(),
+            kind: kind.to_owned(),
+        });
+    }
+    Some(list)
 }
 
 /// The Monday of the week that holds `date`.
@@ -652,6 +690,8 @@ mod tests {
             detail.attendees[0],
             Invitee {
                 name: "Bob".into(),
+                address: "bob@example.test".into(),
+                kind: "Required".into(),
                 response: "Declined",
                 optional: false
             }
@@ -660,6 +700,8 @@ mod tests {
             detail.attendees[1],
             Invitee {
                 name: "cy@example.test".into(),
+                address: "cy@example.test".into(),
+                kind: "Optional".into(),
                 response: "No response",
                 optional: true
             }
@@ -877,5 +919,50 @@ mod tests {
             "an invitation from someone else tells nobody"
         );
         assert!(detail(false, 2).can_respond && !detail(true, 2).can_respond);
+    }
+
+    #[test]
+    fn the_guest_list_goes_only_when_the_addresses_changed_and_keeps_the_kinds() {
+        let guest = |address: &str, kind: &str| Guest {
+            address: address.into(),
+            kind: kind.into(),
+        };
+        let before = [
+            guest("ann@example.test", "Required"),
+            guest("bob@example.test", "Optional"),
+        ];
+        let same = [
+            "BOB@example.test".to_owned(),
+            " ann@example.test".to_owned(),
+        ];
+        assert_eq!(
+            guest_changes(&before, &same),
+            None,
+            "order and case do not count"
+        );
+        let now = [
+            "ann@example.test".to_owned(),
+            "cy@example.test".to_owned(),
+            "cy@example.test".to_owned(),
+        ];
+        assert_eq!(
+            guest_changes(&before, &now),
+            Some(vec![
+                guest("ann@example.test", "Required"),
+                guest("cy@example.test", "Required")
+            ])
+        );
+        let optional = ["bob@example.test".to_owned(), "dee@example.test".to_owned()];
+        assert_eq!(
+            guest_changes(&before, &optional).unwrap()[0],
+            guest("bob@example.test", "Optional"),
+            "a kept guest keeps its kind"
+        );
+        assert_eq!(
+            guest_changes(&before, &[]),
+            Some(Vec::new()),
+            "no guests left is a list too"
+        );
+        assert_eq!(guest_changes(&[], &[]), None);
     }
 }

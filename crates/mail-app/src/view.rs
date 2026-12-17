@@ -3138,10 +3138,32 @@ mod tests {
             (view.events[timed].start, view.events[timed].end)
         });
         view.update(cx, |view, cx| view.select_event(timed, cx));
+        // The form waits for the event in full: it holds the guests.
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
+        assert!(view.read_with(cx, |view, _| view.event_form.is_none()));
+        let full: graph::EventDetail = serde_json::from_value(serde_json::json!({
+            "Id": "e1", "IsOrganizer": true,
+            "Start": {"DateTime": "2026-12-14T09:00:00.0000000", "TimeZone": "UTC"},
+            "End": {"DateTime": "2026-12-14T10:00:00.0000000", "TimeZone": "UTC"},
+            "Attendees": [
+                {"EmailAddress": {"Address": "ann@example.test"}, "Type": "Required"},
+                {"EmailAddress": {"Address": "bob@example.test"}, "Type": "Optional"},
+            ]
+        }))
+        .unwrap();
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Detail("e1".into(), Ok(full)));
+        view.update(cx, |view, cx| view.tick(false, cx));
         cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
         view.read_with(cx, |view, cx| {
             let form = view.event_form.as_ref().expect("the form opens");
             assert_eq!(form.editing.as_deref(), Some("e1"));
+            assert_eq!(
+                form.attendees.read(cx).value().as_ref(),
+                "ann@example.test, bob@example.test"
+            );
             assert_eq!(form.title.read(cx).value().as_ref(), "Event e1");
             assert_eq!(
                 form.start.read(cx).value().as_ref(),
@@ -3162,8 +3184,9 @@ mod tests {
         while let Ok(Request::EventDetail(_)) = requests.try_recv() {}
         view.update(cx, |view, cx| view.save_event_form(cx));
         match requests.try_recv() {
-            Ok(Request::UpdateEvent(id, changed)) => {
+            Ok(Request::UpdateEvent(id, changed, guests)) => {
                 assert_eq!(id, "e1");
+                assert_eq!(guests, None, "the guests did not change, so none is sent");
                 assert_eq!(changed.subject, "Renamed");
                 assert_eq!(
                     changed.start.with_timezone(&chrono::Local).naive_local(),
@@ -3186,8 +3209,32 @@ mod tests {
             assert!(!form.sending);
             assert_eq!(form.error.as_deref(), Some("denied"));
         });
+        // Changing the guests sends the new list: one added, one removed, the kept one as it was.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.event_form.as_ref().unwrap();
+                form.attendees.update(cx, |input, cx| {
+                    input.set_value("ann@example.test, cy@example.test", window, cx)
+                });
+            })
+        });
         view.update(cx, |view, cx| view.save_event_form(cx));
-        assert!(matches!(requests.try_recv(), Ok(Request::UpdateEvent(..))));
+        match requests.try_recv() {
+            Ok(Request::UpdateEvent(_, _, Some(guests))) => assert_eq!(
+                guests,
+                [
+                    graph::Guest {
+                        address: "ann@example.test".into(),
+                        kind: "Required".into()
+                    },
+                    graph::Guest {
+                        address: "cy@example.test".into(),
+                        kind: "Required".into()
+                    },
+                ]
+            ),
+            _ => panic!("expected an UpdateEvent request with the guests"),
+        }
 
         // Once changed, the form closes and the week is read again.
         calendar

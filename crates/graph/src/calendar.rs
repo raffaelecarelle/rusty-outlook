@@ -151,16 +151,34 @@ pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
     body
 }
 
-/// The fields of an event that the form edits. The description and the guests are left alone: the
-/// description on show is flattened text and a PATCH of `Attendees` would replace the list.
-pub(crate) fn update_event_body(event: &NewEvent) -> serde_json::Value {
-    json!({
+/// One guest of an event: the address and what the server calls the guest (`Required`, `Optional`
+/// or `Resource`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub address: String,
+    pub kind: String,
+}
+
+/// The fields of an event that the form edits. The description is left alone (the text on show is
+/// flattened). The guests go only with `guests`: a PATCH of `Attendees` replaces the whole list, and
+/// the server sends invitations to the added and cancellations to the removed.
+pub(crate) fn update_event_body(event: &NewEvent, guests: Option<&[Guest]>) -> serde_json::Value {
+    let mut body = json!({
         "Subject": event.subject,
         "Start": utc_text(event.start),
         "End": utc_text(event.end),
         // An empty name clears the place.
         "Location": { "DisplayName": event.location },
-    })
+    });
+    if let Some(guests) = guests {
+        body["Attendees"] = guests
+            .iter()
+            .map(
+                |guest| json!({ "EmailAddress": { "Address": guest.address }, "Type": guest.kind }),
+            )
+            .collect();
+    }
+    body
 }
 
 /// Where an event is created in `source`.
@@ -349,8 +367,14 @@ impl OutlookMail {
     }
 
     /// Changes the title, times and place of an event (`event.attendees` and `event.body` are not
-    /// sent). The server tells the guests when the owner organized it.
-    pub async fn update_event(&self, id: &str, event: &NewEvent) -> Result<()> {
+    /// sent) and, with `guests`, replaces its guest list. The server tells the guests when the
+    /// owner organized it.
+    pub async fn update_event(
+        &self,
+        id: &str,
+        event: &NewEvent,
+        guests: Option<&[Guest]>,
+    ) -> Result<()> {
         let url = event_url(id);
         crate::mail::ensure_outlook_url(&url)?;
         self.session
@@ -358,7 +382,7 @@ impl OutlookMail {
                 Method::Patch,
                 &url,
                 &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
-                Some(update_event_body(event)),
+                Some(update_event_body(event, guests)),
             )
             .await?;
         Ok(())
@@ -666,13 +690,35 @@ mod tests {
             body: "kept out".into(),
         };
         assert_eq!(
-            update_event_body(&update),
+            update_event_body(&update, None),
             json!({
                 "Subject": "Plan",
                 "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
                 "End": {"DateTime": "2026-12-18T10:00:00", "TimeZone": "UTC"},
                 "Location": {"DisplayName": ""},
             })
+        );
+        // The guest list goes only when asked, as it is: the kinds stay, none is a valid list too.
+        let guests = [
+            Guest {
+                address: "ann@example.test".into(),
+                kind: "Required".into(),
+            },
+            Guest {
+                address: "room@example.test".into(),
+                kind: "Resource".into(),
+            },
+        ];
+        assert_eq!(
+            update_event_body(&update, Some(&guests))["Attendees"],
+            json!([
+                {"EmailAddress": {"Address": "ann@example.test"}, "Type": "Required"},
+                {"EmailAddress": {"Address": "room@example.test"}, "Type": "Resource"},
+            ])
+        );
+        assert_eq!(
+            update_event_body(&update, Some(&[]))["Attendees"],
+            json!([])
         );
         let group = events_url_in(&CalendarSource::Group("g-1".into()));
         assert_eq!(

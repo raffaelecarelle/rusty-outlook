@@ -19,7 +19,7 @@ mod writes;
 
 pub use calendar::{
     Attendee, CalendarCatalog, CalendarEvent, CalendarInfo, CalendarSource, EventDetail,
-    EventLocation, EventTime, GroupInfo, NewEvent, ResponseStatus, Rsvp,
+    EventLocation, EventTime, GroupInfo, Guest, NewEvent, ResponseStatus, Rsvp,
 };
 pub use client::{BATCH_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};

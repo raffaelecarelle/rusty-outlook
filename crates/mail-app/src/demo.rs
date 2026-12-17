@@ -257,6 +257,11 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
 
     let invitee = |name: &str, response, optional| Invitee {
         name: name.into(),
+        address: format!(
+            "{}@example.test",
+            name.split(' ').next().unwrap_or("guest").to_lowercase()
+        ),
+        kind: if optional { "Optional" } else { "Required" }.into(),
         response,
         optional,
     };

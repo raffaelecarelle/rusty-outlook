@@ -1,7 +1,7 @@
 //! The form of a new event, over the right of the Calendar tab.
 
 use chrono::{Local, NaiveDate};
-use graph::NewEvent;
+use graph::{Guest, NewEvent};
 
 use super::*;
 use crate::calendar::{self, Event, FormText, ShowAs};
@@ -25,6 +25,8 @@ pub(super) struct EventForm {
     pub(super) error: Option<String>,
     /// The id of the event being changed; `None` for a new one.
     pub(super) editing: Option<String>,
+    /// The guests the event had when the form opened; the list goes only if the field changes it.
+    pub(super) guests: Vec<Guest>,
 }
 
 impl MailView {
@@ -38,12 +40,30 @@ impl MailView {
             .selected_event
             .and_then(|index| self.events.get(index))
             .cloned();
+        // The guests come with the event in full; the form waits for it.
+        let DetailState::Ready(detail) = &self.event_detail else {
+            return;
+        };
+        let guests: Vec<Guest> = detail
+            .attendees
+            .iter()
+            .filter(|invitee| !invitee.address.is_empty())
+            .map(|invitee| Guest {
+                address: invitee.address.clone(),
+                kind: invitee.kind.clone(),
+            })
+            .collect();
         if let Some(event) = event.filter(|event| !event.all_day) {
-            self.open_form(Some(event), window, cx);
+            self.open_form(Some((event, guests)), window, cx);
         }
     }
 
-    fn open_form(&mut self, edit: Option<Event>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_form(
+        &mut self,
+        edit: Option<(Event, Vec<Guest>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = Local::now().naive_local();
         // The week on screen: today when it holds today, else its Monday.
         let day = if calendar::monday_of(now.date()) == self.week {
@@ -52,7 +72,7 @@ impl MailView {
             self.week
         };
         let (date, start, end) = match &edit {
-            Some(event) => (
+            Some((event, _)) => (
                 event.start.format("%Y-%m-%d").to_string(),
                 event.start.format("%H:%M").to_string(),
                 event.end.format("%H:%M").to_string(),
@@ -69,18 +89,28 @@ impl MailView {
         };
         let title_text = edit
             .as_ref()
-            .map(|event| event.title.clone())
+            .map(|(event, _)| event.title.clone())
             .unwrap_or_default();
         let place = edit
             .as_ref()
-            .map(|event| event.location.clone())
+            .map(|(event, _)| event.location.clone())
+            .unwrap_or_default();
+        let invited = edit
+            .as_ref()
+            .map(|(_, guests)| {
+                guests
+                    .iter()
+                    .map(|guest| guest.address.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
             .unwrap_or_default();
         let title = input(title_text, "Add a title", cx, window);
         let date = input(date, "2026-12-18", cx, window);
         let start = input(start, "09:00", cx, window);
         let end = input(end, "10:00", cx, window);
         let location = input(place, "Optional", cx, window);
-        let attendees = input(String::new(), "Optional: name@example.com, …", cx, window);
+        let attendees = input(invited, "Optional: name@example.com, …", cx, window);
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 10)
@@ -95,7 +125,7 @@ impl MailView {
                 .position(|entry| entry.can_edit && (entry.checked || !checked))
         };
         let calendar = match &edit {
-            Some(event) => event.calendar,
+            Some((event, _)) => event.calendar,
             None => writable(true).or(writable(false)).unwrap_or(0),
         };
         self.event_form = Some(EventForm {
@@ -110,7 +140,8 @@ impl MailView {
             monday: self.week,
             calendar,
             error: None,
-            editing: edit.map(|event| event.id),
+            editing: edit.as_ref().map(|(event, _)| event.id.clone()),
+            guests: edit.map(|(_, guests)| guests).unwrap_or_default(),
         });
         cx.notify();
     }
@@ -158,7 +189,12 @@ impl MailView {
             .as_ref()
             .and_then(|form| form.editing.clone())
         {
-            self.save_edit(id, event, monday, cx);
+            let before = self
+                .event_form
+                .as_ref()
+                .map_or(&[][..], |form| &form.guests[..]);
+            let guests = calendar::guest_changes(before, &event.attendees);
+            self.save_edit(id, event, guests, monday, cx);
             return;
         }
         let Some(entry) = self.calendars.get(index).filter(|entry| entry.can_edit) else {
@@ -205,12 +241,13 @@ impl MailView {
         &mut self,
         id: String,
         event: NewEvent,
+        guests: Option<Vec<Guest>>,
         monday: NaiveDate,
         cx: &mut Context<Self>,
     ) {
         match &self.wanted {
             Some(wanted) => {
-                if wanted.send(Request::UpdateEvent(id, event)).is_ok()
+                if wanted.send(Request::UpdateEvent(id, event, guests)).is_ok()
                     && let Some(form) = &mut self.event_form
                 {
                     form.sending = true;
@@ -309,7 +346,14 @@ impl MailView {
                 .into_any_element()
         };
         let editing = form.editing.is_some();
-        let invites = !editing && !form.attendees.read(cx).value().trim().is_empty();
+        let typed = form.attendees.read(cx).value().to_string();
+        let invites = if editing {
+            // An edit tells people only when the guest list changes.
+            crate::compose::optional_recipients(&typed)
+                .is_ok_and(|list| calendar::guest_changes(&form.guests, &list).is_some())
+        } else {
+            !typed.trim().is_empty()
+        };
         let sending = form.sending;
         let save = h_flex()
             .id("event-save")
@@ -332,6 +376,8 @@ impl MailView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if sending {
                         "Saving…"
+                    } else if invites && editing {
+                        "Send updates"
                     } else if invites {
                         "Send invitations"
                     } else {
@@ -386,9 +432,10 @@ impl MailView {
                         .child(field("From", plain(&form.start)))
                         .child(field("To", plain(&form.end)))
                         .child(field("Where", plain(&form.location)))
-                        // ponytail: guests and description are not edited, only set on a new event.
+                        .child(field("Invite", plain(&form.attendees)))
+                        // ponytail: the description is set on a new event, not edited.
                         .when(!editing, |panel| {
-                            panel.child(field("Invite", plain(&form.attendees))).child(
+                            panel.child(
                                 div()
                                     .id("event-body")
                                     .flex_1()
