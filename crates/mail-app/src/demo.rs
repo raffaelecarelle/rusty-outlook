@@ -60,16 +60,33 @@ pub fn fill(store: &Store, bodies: &Bodies) {
         .collect();
     store.apply_mail_changes(&messages, &[]).unwrap();
     let mut bodies = bodies.lock().unwrap();
-    for message in &messages {
+    // The first message is HTML mail with a table signature, to see the formatting.
+    if let Some(first) = messages.first() {
+        let html = "<p>Hi,</p><p>this is <b>HTML</b> mail with <i>formatting</i> and a \
+            <a href=\"https://example.com\">link</a>.</p><ul><li>first point</li><li>second \
+            point</li></ul><blockquote>An older message, quoted.</blockquote><p>Thanks,</p>\
+            <table><tr><td><b>Demo Sender</b><br>Demo role<br>Demo Company</td>\
+            <td>Tel +00 000 0000<br><a href=\"mailto:demo@example.com\">demo@example.com</a>\
+            </td></tr></table>";
+        let rich = crate::body::to_rich("HTML", html);
+        bodies.insert(
+            first.id.clone(),
+            Ok(crate::sync::Body {
+                text: crate::body::to_text("HTML", html),
+                html: rich,
+            }),
+        );
+    }
+    for message in messages.iter().skip(1) {
         bodies.insert(
             message.id.clone(),
-            Ok(format!(
+            Ok(crate::sync::Body::from(format!(
                 "Hi,\n\nthis is the body of \"{}\", written for the demo.\n\nIt has a few paragraphs so the \
                  reading pane has something to wrap and scroll. Nothing here comes from a real \
                  mailbox.\n\n- first point\n- second point\n\nThanks,\n{}",
                 message.subject,
                 message.from_name.as_deref().unwrap_or_default()
-            )),
+            ))),
         );
     }
 }

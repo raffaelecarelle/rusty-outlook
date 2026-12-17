@@ -18,11 +18,23 @@ use crate::{attachment, body};
 
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
-/// Plain-text bodies by message id, or why one could not be loaded.
 /// Result of the last send or draft save: `None` while it runs or before any. A save answers
 /// with the draft's id.
 pub type Outbox = Arc<Mutex<Option<Result<Option<String>, String>>>>;
-pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
+/// A loaded message body: always as text (to quote and to notify), and for HTML mail also the
+/// cleaned HTML the reading pane shows with its formatting.
+#[derive(Debug, Clone, Default)]
+pub struct Body {
+    pub text: String,
+    pub html: Option<String>,
+}
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Self { text, html: None }
+    }
+}
+/// Bodies by message id, or why one could not be loaded.
+pub type Bodies = Arc<Mutex<HashMap<String, Result<Body, String>>>>;
 /// A draft as the composer needs it to continue editing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedDraft {
@@ -666,7 +678,10 @@ async fn serve(
                 }
                 Ok(message
                     .body
-                    .map(|body| body::to_text(&body.content_type, &body.content))
+                    .map(|body| Body {
+                        text: body::to_text(&body.content_type, &body.content),
+                        html: body::to_rich(&body.content_type, &body.content),
+                    })
                     .unwrap_or_default())
             }
             Err(error) => Err(error.to_string()),

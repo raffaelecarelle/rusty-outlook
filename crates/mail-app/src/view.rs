@@ -15,6 +15,7 @@ use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -496,7 +497,7 @@ impl MailView {
             .ok()
             .and_then(|bodies| bodies.get(&message.id).cloned());
         match loaded {
-            Some(Ok(text)) => text,
+            Some(Ok(body)) => body.text,
             _ => message.preview.clone(),
         }
     }
@@ -1635,14 +1636,17 @@ impl MailView {
     }
 
     /// The body as lines, scrollable; the preview until the body arrives.
-    fn body(&self, message: &MailMessageRecord, cx: &mut Context<Self>) -> impl IntoElement {
+    fn body(&self, message: &MailMessageRecord, cx: &mut Context<Self>) -> AnyElement {
         let loaded = self
             .bodies
             .lock()
             .ok()
             .and_then(|bodies| bodies.get(&message.id).cloned());
         let (text, muted) = match loaded {
-            Some(Ok(text)) => (text, false),
+            Some(Ok(body)) => match body.html {
+                Some(html) => return Self::rich_body(&message.id, html),
+                None => (body.text, false),
+            },
             Some(Err(error)) => (format!("Could not load the message: {error}"), true),
             None if self.wanted.is_some() => ("Loading…".to_owned(), true),
             None => (message.preview.clone(), false),
@@ -1682,6 +1686,24 @@ impl MailView {
                     ),
                 )
             })
+            .into_any_element()
+    }
+
+    /// HTML mail with its formatting. The text was cleaned in `body::to_rich`: no images, no
+    /// styles; links only to web and mail addresses, opened in the default browser or mail app.
+    fn rich_body(id: &str, html: String) -> AnyElement {
+        v_flex()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .pb(px(12.))
+            .child(
+                TextView::html(SharedString::from(format!("body-{id}")), html)
+                    .selectable(true)
+                    .on_link_click(|url, _, _, cx| cx.open_url(url)),
+            )
+            .into_any_element()
     }
 
     /// Asks the sync thread to save an attachment of the open message.
