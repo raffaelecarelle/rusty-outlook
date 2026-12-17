@@ -733,11 +733,43 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 );
                 println!("is organizer: {}", back.is_organizer == Some(true));
                 println!("attendees: {}", back.attendees.len());
+                // The form's edit: new title, 30 minutes later, no place; the text stays.
+                let changed = graph::NewEvent {
+                    subject: "rusty-outlook selftest event, changed".into(),
+                    start: new.start + Duration::minutes(30),
+                    end: new.end + Duration::minutes(30),
+                    location: String::new(),
+                    attendees: Vec::new(),
+                    body: String::new(),
+                };
+                mail.update_event(&id, &changed).await?;
+                println!("updated: ok");
+                let back = mail.event(&id).await?;
+                println!(
+                    "title changed: {}",
+                    back.subject.as_deref() == Some(changed.subject.as_str())
+                );
+                println!(
+                    "times moved (UTC): {}",
+                    back.start.utc() == Some(changed.start) && back.end.utc() == Some(changed.end)
+                );
+                println!(
+                    "place cleared: {}",
+                    back.location
+                        .as_ref()
+                        .is_none_or(|l| l.display_name.is_empty())
+                );
+                println!(
+                    "text kept: {}",
+                    back.body
+                        .as_ref()
+                        .is_some_and(|b| b.content.contains("Safe to delete"))
+                );
                 let week = mail
                     .events_in(
                         &source,
                         new.start - Duration::hours(1),
-                        new.end + Duration::hours(1),
+                        new.end + Duration::hours(2),
                     )
                     .await?;
                 println!("in the calendar view: {}", week.iter().any(|e| e.id == id));

@@ -251,6 +251,10 @@ impl MailView {
                     }
                     changed = true;
                 }
+                CalendarAnswer::Updated(id, result) => {
+                    self.event_updated(&id, result);
+                    changed = true;
+                }
                 CalendarAnswer::Created(result) => {
                     self.event_created(result);
                     changed = true;
@@ -966,29 +970,49 @@ impl MailView {
                     let confirm = self.delete_state == DeleteState::Confirm;
                     let sending = self.delete_state == DeleteState::Sending;
                     let red = theme::color(0xd13438);
-                    let mut controls = h_flex().mt(px(8.)).gap(px(8.)).items_center().child(
-                        h_flex()
-                            .id("event-delete")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(red)
-                            .text_size(px(13.))
-                            .when(!confirm, |button| button.text_color(red))
-                            .when(confirm, |button| button.bg(red).text_color(white()))
-                            .when(sending, |button| button.opacity(0.5))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
-                            .child(if sending {
-                                "Deleting…"
-                            } else if confirm {
-                                "Yes, delete"
-                            } else {
-                                "Delete"
-                            }),
-                    );
+                    // Only an event of the owner's, at set times, can be changed from here.
+                    let can_edit = !detail.can_respond && !event.all_day;
+                    let edit = h_flex()
+                        .id("event-edit")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .hover(|button| button.bg(theme::row_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| this.edit_selected(window, cx)))
+                        .child("Edit");
+                    let mut controls = h_flex()
+                        .mt(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .when(can_edit, |row| row.child(edit))
+                        .child(
+                            h_flex()
+                                .id("event-delete")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(red)
+                                .text_size(px(13.))
+                                .when(!confirm, |button| button.text_color(red))
+                                .when(confirm, |button| button.bg(red).text_color(white()))
+                                .when(sending, |button| button.opacity(0.5))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
+                                .child(if sending {
+                                    "Deleting…"
+                                } else if confirm {
+                                    "Yes, delete"
+                                } else {
+                                    "Delete"
+                                }),
+                        );
                     if confirm {
                         controls = controls.child(
                             h_flex()

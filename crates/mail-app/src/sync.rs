@@ -48,6 +48,8 @@ pub enum CalendarAnswer {
     Responded(String, Rsvp, Result<(), String>),
     /// A new event was created (its id) or not.
     Created(Result<String, String>),
+    /// An event was changed (its id) or not.
+    Updated(String, Result<(), String>),
     /// An event was deleted (its id) or not.
     Deleted(String, Result<(), String>),
     /// The calendars to pick from, or why they could not be listed.
@@ -92,6 +94,8 @@ pub enum Request {
     CreateEvent(NewEvent, CalendarSource),
     /// Delete this event; the answer lands in the `Calendar` as `Deleted`.
     DeleteEvent(String),
+    /// Change the title, times and place of this event; the answer lands as `Updated`.
+    UpdateEvent(String, NewEvent),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -226,6 +230,7 @@ async fn serve(
         let mut wanted_answers = Vec::new();
         let mut wanted_created = Vec::new();
         let mut wanted_deleted = Vec::new();
+        let mut wanted_updated = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -246,6 +251,7 @@ async fn serve(
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
                 Request::CreateEvent(event, source) => wanted_created.push((event, source)),
                 Request::DeleteEvent(id) => wanted_deleted.push(id),
+                Request::UpdateEvent(id, event) => wanted_updated.push((id, event)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -343,6 +349,15 @@ async fn serve(
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.extend(failed.into_iter().map(CalendarAnswer::SourceFailed));
                 calendar.push(CalendarAnswer::Week(from, result));
+            }
+        }
+        for (id, event) in wanted_updated {
+            let result = mail
+                .update_event(&id, &event)
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Updated(id, result));
             }
         }
         for id in wanted_deleted {

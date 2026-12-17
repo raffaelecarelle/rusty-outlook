@@ -151,6 +151,18 @@ pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
     body
 }
 
+/// The fields of an event that the form edits. The description and the guests are left alone: the
+/// description on show is flattened text and a PATCH of `Attendees` would replace the list.
+pub(crate) fn update_event_body(event: &NewEvent) -> serde_json::Value {
+    json!({
+        "Subject": event.subject,
+        "Start": utc_text(event.start),
+        "End": utc_text(event.end),
+        // An empty name clears the place.
+        "Location": { "DisplayName": event.location },
+    })
+}
+
 /// Where an event is created in `source`.
 pub(crate) fn events_url_in(source: &CalendarSource) -> String {
     match source {
@@ -334,6 +346,22 @@ impl OutlookMail {
     /// sends the invitations.
     pub async fn create_event(&self, event: &NewEvent) -> Result<String> {
         self.create_event_in(&CalendarSource::Default, event).await
+    }
+
+    /// Changes the title, times and place of an event (`event.attendees` and `event.body` are not
+    /// sent). The server tells the guests when the owner organized it.
+    pub async fn update_event(&self, id: &str, event: &NewEvent) -> Result<()> {
+        let url = event_url(id);
+        crate::mail::ensure_outlook_url(&url)?;
+        self.session
+            .request(
+                Method::Patch,
+                &url,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+                Some(update_event_body(event)),
+            )
+            .await?;
+        Ok(())
     }
 
     /// `create_event` in a calendar of the owner's choice.
@@ -628,6 +656,23 @@ mod tests {
         assert!(
             other.ends_with("/events") && !other.contains("AAMk/x="),
             "{other}"
+        );
+        let update = NewEvent {
+            subject: "Plan".into(),
+            start: Utc.with_ymd_and_hms(2026, 12, 18, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap(),
+            location: String::new(),
+            attendees: vec!["ann@example.test".into()],
+            body: "kept out".into(),
+        };
+        assert_eq!(
+            update_event_body(&update),
+            json!({
+                "Subject": "Plan",
+                "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
+                "End": {"DateTime": "2026-12-18T10:00:00", "TimeZone": "UTC"},
+                "Location": {"DisplayName": ""},
+            })
         );
         let group = events_url_in(&CalendarSource::Group("g-1".into()));
         assert_eq!(

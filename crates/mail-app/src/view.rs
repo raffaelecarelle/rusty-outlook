@@ -3070,6 +3070,139 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editing_an_event_fills_the_form_from_it_and_sends_only_the_changes_then_reads_the_week_again(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::Duration;
+        use graph::{CalendarEvent, EventTime};
+
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let (from, _) = crate::calendar::range(view.read_with(cx, |view, _| view.week));
+        let time = |hours: i64| EventTime {
+            date_time: (from + Duration::hours(hours))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        let event = |id: &str, all_day: bool| CalendarEvent {
+            id: id.into(),
+            subject: Some(format!("Event {id}")),
+            start: time(34),
+            end: time(35),
+            is_all_day: all_day,
+            is_cancelled: false,
+            location: None,
+            organizer: None,
+            show_as: None,
+            calendar: 0,
+        };
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![event("e1", false), event("day", true)]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+
+        // An all-day event is not edited from here.
+        let all_day = view.read_with(cx, |view, _| {
+            view.events.iter().position(|event| event.all_day).unwrap()
+        });
+        view.update(cx, |view, cx| view.select_event(all_day, cx));
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
+        assert!(view.read_with(cx, |view, _| view.event_form.is_none()));
+
+        // The form starts from the event; only the title changes.
+        let timed = view.read_with(cx, |view, _| {
+            view.events.iter().position(|event| !event.all_day).unwrap()
+        });
+        let (start, end) = view.read_with(cx, |view, _| {
+            (view.events[timed].start, view.events[timed].end)
+        });
+        view.update(cx, |view, cx| view.select_event(timed, cx));
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
+        view.read_with(cx, |view, cx| {
+            let form = view.event_form.as_ref().expect("the form opens");
+            assert_eq!(form.editing.as_deref(), Some("e1"));
+            assert_eq!(form.title.read(cx).value().as_ref(), "Event e1");
+            assert_eq!(
+                form.start.read(cx).value().as_ref(),
+                start.format("%H:%M").to_string()
+            );
+            assert_eq!(
+                form.end.read(cx).value().as_ref(),
+                end.format("%H:%M").to_string()
+            );
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.event_form.as_ref().unwrap();
+                form.title
+                    .update(cx, |input, cx| input.set_value("Renamed", window, cx));
+            })
+        });
+        while let Ok(Request::EventDetail(_)) = requests.try_recv() {}
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::UpdateEvent(id, changed)) => {
+                assert_eq!(id, "e1");
+                assert_eq!(changed.subject, "Renamed");
+                assert_eq!(
+                    changed.start.with_timezone(&chrono::Local).naive_local(),
+                    start
+                );
+                assert_eq!(changed.end.with_timezone(&chrono::Local).naive_local(), end);
+            }
+            _ => panic!("expected an UpdateEvent request"),
+        }
+        assert!(requests.try_recv().is_err());
+
+        // A refusal keeps the form open with the reason; a second save asks again.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Updated("e1".into(), Err("denied".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let form = view.event_form.as_ref().expect("the form stays open");
+            assert!(!form.sending);
+            assert_eq!(form.error.as_deref(), Some("denied"));
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        assert!(matches!(requests.try_recv(), Ok(Request::UpdateEvent(..))));
+
+        // Once changed, the form closes and the week is read again.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Updated("e1".into(), Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.event_form.is_none()));
+        match requests.try_recv() {
+            Ok(Request::Events(a, _, _)) => assert_eq!(a, from),
+            _ => panic!("expected the week to be read again"),
+        }
+    }
+
+    #[gpui_kit::test]
     fn the_demo_calendar_fills_the_week_without_a_server(cx: &mut TestAppContext) {
         use super::calendar_pane::DetailState;
 
@@ -3099,7 +3232,31 @@ mod tests {
             DetailState::Ready(_)
         )));
 
+        // Editing changes the event in place.
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        let edited = view.read_with(cx, |view, _| view.events[0].id.clone());
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.edit_selected(window, cx);
+                let form = view.event_form.as_ref().expect("the form opens");
+                form.title
+                    .update(cx, |input, cx| input.set_value("Renamed", window, cx));
+                form.location
+                    .update(cx, |input, cx| input.set_value("Room 9", window, cx));
+                view.save_event_form(cx);
+            })
+        });
+        view.read_with(cx, |view, _| {
+            assert!(view.event_form.is_none());
+            let event = view.events.iter().find(|event| event.id == edited).unwrap();
+            assert_eq!(
+                (event.title.as_str(), event.location.as_str()),
+                ("Renamed", "Room 9")
+            );
+        });
+
         // Deleting takes the event out of the week after the second click.
+        view.update(cx, |view, cx| view.select_event(0, cx));
         let before_delete = view.read_with(cx, |view, _| view.events.len());
         view.update(cx, |view, cx| view.delete_selected(cx));
         assert_eq!(
