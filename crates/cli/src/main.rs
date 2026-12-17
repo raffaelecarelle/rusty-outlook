@@ -40,6 +40,10 @@ enum Command {
     MailForwardCheck,
     /// Outlook: read the calendar for the next 14 days and print counts only (no titles).
     CalendarEvents,
+    /// Outlook: finds an upcoming invitation the owner already ACCEPTED, accepts it again without
+    /// telling the organizer (SendResponse false), reads it again and prints whether the answer
+    /// is still Accepted. Changes nothing visible; never declines. Prints no names or text.
+    CalendarRespondCheck,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -107,6 +111,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailDraftCheck
             | Command::MailForwardCheck
             | Command::CalendarEvents
+            | Command::CalendarRespondCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -127,6 +132,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailDraftCheck
         | Command::MailForwardCheck
         | Command::CalendarEvents
+        | Command::CalendarRespondCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -495,6 +501,40 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             println!("with a body: {with_body}");
             println!("with a meeting link in the body: {with_link}");
             println!("with the owner's answer: {with_answer}");
+        }
+        Command::CalendarRespondCheck => {
+            let mail = graph::OutlookMail::new(session);
+            let from = chrono::Utc::now();
+            let events = mail.events(from, from + chrono::Duration::days(14)).await?;
+            let mut found = None;
+            for event in events.iter().filter(|event| !event.is_cancelled) {
+                let detail = mail.event(&event.id).await?;
+                let accepted = detail
+                    .response_status
+                    .as_ref()
+                    .and_then(|status| status.response.as_deref())
+                    == Some("Accepted");
+                if accepted && detail.is_organizer != Some(true) {
+                    found = Some(detail.id);
+                    break;
+                }
+            }
+            let Some(id) = found else {
+                println!(
+                    "no accepted invitation from someone else in the next 14 days: nothing done"
+                );
+                return Ok(());
+            };
+            println!("found an accepted invitation");
+            mail.respond_with(&id, graph::Rsvp::Accept, false).await?;
+            println!("accept without telling the organizer: ok");
+            let after = mail.event(&id).await?;
+            let answer = after
+                .response_status
+                .and_then(|status| status.response)
+                .unwrap_or_default();
+            println!("answer after: {answer}");
+            println!("still accepted: {}", answer == "Accepted");
         }
         Command::MailForwardCheck => {
             let mail = graph::OutlookMail::new(session);

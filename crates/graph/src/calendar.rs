@@ -132,9 +132,9 @@ pub(crate) fn respond_url(id: &str, answer: Rsvp) -> String {
     format!("{}/{}", event_url(id), answer.action())
 }
 
-/// The organizer is told (`SendResponse`), as Outlook does by default; no comment is added.
-pub(crate) fn respond_body() -> serde_json::Value {
-    json!({ "Comment": "", "SendResponse": true })
+/// With `send_response` the organizer is told, as Outlook does by default; no comment is added.
+pub(crate) fn respond_body(send_response: bool) -> serde_json::Value {
+    json!({ "Comment": "", "SendResponse": send_response })
 }
 
 pub(crate) fn event_url(id: &str) -> String {
@@ -155,6 +155,11 @@ impl OutlookMail {
     /// Answers an invitation; the server tells the organizer. A declined event leaves the
     /// calendar, an accepted or tentative one stays.
     pub async fn respond(&self, id: &str, answer: Rsvp) -> Result<()> {
+        self.respond_with(id, answer, true).await
+    }
+
+    /// `respond`, choosing whether the organizer is told (the probe answers without telling).
+    pub async fn respond_with(&self, id: &str, answer: Rsvp, send_response: bool) -> Result<()> {
         let url = respond_url(id, answer);
         crate::mail::ensure_outlook_url(&url)?;
         self.session
@@ -162,7 +167,7 @@ impl OutlookMail {
                 Method::Post,
                 &url,
                 &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
-                Some(respond_body()),
+                Some(respond_body(send_response)),
             )
             .await?;
         Ok(())
@@ -288,7 +293,14 @@ mod tests {
             assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
             assert!(crate::mail::ensure_outlook_url(&url).is_ok());
         }
-        assert_eq!(respond_body(), json!({"Comment": "", "SendResponse": true}));
+        assert_eq!(
+            respond_body(true),
+            json!({"Comment": "", "SendResponse": true})
+        );
+        assert_eq!(
+            respond_body(false),
+            json!({"Comment": "", "SendResponse": false})
+        );
     }
 
     #[test]
