@@ -146,6 +146,12 @@ pub struct MailView {
     /// The contact being written, and where the deletion of the one on show stands.
     contact_form: Option<contact_form::ContactForm>,
     contact_delete: DeleteState,
+    /// People of the organization that Enter in the search box found, for the text it was asked.
+    directory: Vec<graph::Contact>,
+    directory_query: String,
+    directory_state: CalendarState,
+    /// A directory person being added to the contacts, until the server answers.
+    directory_adding: Option<graph::NewContact>,
     _people_search: Subscription,
     /// The Monday of the week the calendar shows, its events and what the server said.
     week: chrono::NaiveDate,
@@ -200,12 +206,18 @@ impl MailView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search this folder"));
         let subscription = cx.subscribe_in(&search, window, Self::on_search);
         let people_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search people"));
-        let people_subscription =
-            cx.subscribe_in(&people_search, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
+        let people_subscription = cx.subscribe_in(
+            &people_search,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                match event {
+                    // New text: the directory hits of the old text no longer answer it.
+                    InputEvent::Change => this.people_text_changed(cx),
+                    InputEvent::PressEnter { .. } => this.search_directory(cx),
+                    _ => {}
                 }
-            });
+            },
+        );
         let mut view = MailView {
             store,
             folders: Vec::new(),
@@ -234,6 +246,10 @@ impl MailView {
             selected_person: None,
             contact_form: None,
             contact_delete: DeleteState::Idle,
+            directory: Vec::new(),
+            directory_query: String::new(),
+            directory_state: CalendarState::Idle,
+            directory_adding: None,
             _people_search: people_subscription,
             week: crate::calendar::monday_of(Local::now().date_naive()),
             calendar_view: calendar_pane::CalendarView::Week,
@@ -4203,6 +4219,112 @@ mod tests {
             assert!(view.people.is_empty() && view.selected_person.is_none());
             assert!(view.section == Section::People);
         });
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_the_people_search_asks_the_directory_and_a_found_person_can_be_added(
+        cx: &mut TestAppContext,
+    ) {
+        use super::Section;
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_people(cx));
+        let known = graph::Contact {
+            id: "c1".into(),
+            name: "Ann Known".into(),
+            emails: vec!["ann@example.test".into()],
+            ..graph::Contact::default()
+        };
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::People(Ok((vec![known], false))));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+        assert!(view.read_with(cx, |view, _| view.section == Section::People));
+
+        // Enter with nothing typed asks nothing; with text it asks the directory for it.
+        view.update(cx, |view, cx| view.search_directory(cx));
+        assert!(requests.try_recv().is_err());
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.people_search
+                    .update(cx, |input, cx| input.set_value("ann", window, cx))
+            })
+        });
+        view.update(cx, |view, cx| view.search_directory(cx));
+        match requests.try_recv() {
+            Ok(Request::SearchPeople(query)) => assert_eq!(query, "ann"),
+            _ => panic!("expected a SearchPeople request"),
+        }
+        let person = |id: &str, name: &str, email: &str| graph::Contact {
+            id: id.into(),
+            name: name.into(),
+            emails: vec![email.into()],
+            phones: vec![("Work", "+39 02 000".to_owned())],
+            ..graph::Contact::default()
+        };
+        // An answer for other text is dropped; the right one shows, without who is already a
+        // contact.
+        calendar.lock().unwrap().push(CalendarAnswer::Directory(
+            "bob".into(),
+            Ok(vec![person("people-x", "Bob", "bob@example.test")]),
+        ));
+        calendar.lock().unwrap().push(CalendarAnswer::Directory(
+            "ann".into(),
+            Ok(vec![
+                person("people-p1", "Ann Known", "ANN@example.test"),
+                person("people-p2", "Ann Other", "other@example.test"),
+            ]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.directory.len(), 1);
+            assert_eq!(view.directory[0].name, "Ann Other");
+        });
+
+        // Adding it sends a contact with its data, and the list takes it when the server answers.
+        view.update(cx, |view, cx| {
+            view.selected_person = Some("people-p2".into());
+            view.add_directory_person(cx);
+        });
+        match requests.try_recv() {
+            Ok(Request::CreateContact(contact)) => {
+                assert_eq!(contact.name, "Ann Other");
+                assert_eq!(contact.work_phones, ["+39 02 000"]);
+            }
+            _ => panic!("expected a CreateContact request"),
+        }
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::ContactCreated(Ok("c2".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.people.len(), 2);
+            assert_eq!(view.selected_person.as_deref(), Some("c2"));
+        });
+
+        // Typing again (the box tells the view with this call) forgets the directory hits.
+        view.update(cx, |view, cx| view.people_text_changed(cx));
+        view.read_with(cx, |view, _| assert!(view.directory.is_empty()));
     }
 
     #[gpui_kit::test]

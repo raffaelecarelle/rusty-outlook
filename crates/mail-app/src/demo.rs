@@ -302,6 +302,26 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
     }
 }
 
+/// The directory of the demo organization, made up: people that are not contacts.
+pub fn directory() -> Vec<graph::Contact> {
+    let person = |name: &str, company: &str, title: &str| {
+        let slug = name.to_lowercase().replace(' ', ".");
+        graph::Contact {
+            id: format!("people-demo-{slug}"),
+            name: name.into(),
+            company: company.into(),
+            job_title: title.into(),
+            emails: vec![format!("{slug}@example.test")],
+            phones: vec![("Work", "+39 02 0000 0100".to_owned())],
+        }
+    };
+    vec![
+        person("Gus Directory", "Example Ltd", "Facilities"),
+        person("Hal Colleague", "Example Ltd", "Finance"),
+        person("Ida Teammate", "Example Ltd", "Engineering"),
+    ]
+}
+
 /// The contacts of the demo mailbox, made up.
 pub fn contacts() -> Vec<graph::Contact> {
     let person = |name: &str, company: &str, title: &str, phones: &[(&'static str, &str)]| {

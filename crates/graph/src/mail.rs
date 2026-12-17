@@ -24,6 +24,10 @@ pub(crate) const API: &str = "https://outlook.office.com/api/v2.0";
 const READ_SCOPE: &str = "Mail.ReadWrite";
 pub(crate) const CALENDAR_SCOPE: &str = "Calendars.ReadWrite";
 pub(crate) const CONTACTS_SCOPE: &str = "Contacts.ReadWrite";
+/// The people the owner works with and the directory (`/me/people`).
+// ponytail: the scope is the documented one; no test account has shown that the borrowed token
+// carries it, so the first search says what the server answers.
+pub(crate) const PEOPLE_SCOPE: &str = "People.Read";
 const SEND_SCOPE: &str = "Mail.Send";
 /// Delta needs `track-changes`; the page size is `maxpagesize` (`$top` is ignored by delta).
 const PREFER_DELTA: &str = "odata.track-changes, odata.maxpagesize=100";

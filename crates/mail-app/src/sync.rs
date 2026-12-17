@@ -59,6 +59,8 @@ pub enum CalendarAnswer {
     ContactCreated(Result<String, String>),
     ContactUpdated(String, Result<(), String>),
     ContactDeleted(String, Result<(), String>),
+    /// The people of the directory that match the text that was searched, or why not.
+    Directory(String, Result<Vec<graph::Contact>, String>),
     /// The calendars to pick from, or why they could not be listed.
     List(Result<CalendarCatalog, String>),
     /// One of the calendars asked for (its index in the list) could not be read.
@@ -111,6 +113,8 @@ pub enum Request {
     /// Changes the contact with this id.
     UpdateContact(String, graph::NewContact),
     DeleteContact(String),
+    /// Searches the people of the organization (`/me/people`) for this text.
+    SearchPeople(String),
     /// Moves a timed event to other times (start, end), changing nothing else.
     RescheduleEvent(String, DateTime<Utc>, DateTime<Utc>),
     /// Sync this folder next.
@@ -271,6 +275,7 @@ async fn serve(
         let mut wanted_updated = Vec::new();
         let mut wanted_moved = Vec::new();
         let mut contact_writes = Vec::new();
+        let mut wanted_directory = None;
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -294,6 +299,7 @@ async fn serve(
                 Request::DeleteEvent(id) => wanted_deleted.push(id),
                 Request::UpdateEvent(id, event, guests) => wanted_updated.push((id, event, guests)),
                 Request::RescheduleEvent(id, start, end) => wanted_moved.push((id, start, end)),
+                Request::SearchPeople(query) => wanted_directory = Some(query),
                 request @ (Request::CreateContact(_)
                 | Request::UpdateContact(..)
                 | Request::DeleteContact(_)) => contact_writes.push(request),
@@ -364,6 +370,15 @@ async fn serve(
             let result = mail.contacts().await.map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::People(result));
+            }
+        }
+        if let Some(query) = wanted_directory {
+            let result = mail
+                .search_people(&query)
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Directory(query, result));
             }
         }
         if wanted_list {

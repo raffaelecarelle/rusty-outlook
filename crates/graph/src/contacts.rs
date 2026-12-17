@@ -5,7 +5,7 @@ use serde_json::json;
 use session::Method;
 
 use crate::error::Result;
-use crate::mail::{API, CONTACTS_SCOPE, OutlookMail, encode};
+use crate::mail::{API, CONTACTS_SCOPE, OutlookMail, PEOPLE_SCOPE, encode};
 
 /// Pages of 100 contacts read at most; a bigger address book shows its first part.
 const PAGES: usize = 30;
@@ -71,6 +71,87 @@ pub(crate) fn contact_body(contact: &NewContact) -> serde_json::Value {
         "HomePhones": contact.home_phones,
         "MobilePhone1": contact.mobile_phone,
     })
+}
+
+/// One entry of `/me/people`: someone the owner works with, from the contacts or the directory.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawPerson {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    company_name: Option<String>,
+    #[serde(default)]
+    job_title: Option<String>,
+    #[serde(default)]
+    scored_email_addresses: Vec<RawScoredEmail>,
+    #[serde(default)]
+    phones: Vec<RawPhone>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawScoredEmail {
+    #[serde(default)]
+    address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawPhone {
+    /// `Business`, `Mobile`, `Home`, …
+    #[serde(default, rename = "Type")]
+    kind: Option<String>,
+    #[serde(default)]
+    number: Option<String>,
+}
+
+impl Contact {
+    fn from_person(raw: RawPerson) -> Contact {
+        let emails: Vec<String> = raw
+            .scored_email_addresses
+            .into_iter()
+            .filter_map(|email| email.address)
+            .map(|address| address.trim().to_owned())
+            .filter(|address| !address.is_empty())
+            .collect();
+        let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
+        let name = text(raw.display_name);
+        Contact {
+            // Prefixed, so that an entry of the directory never takes the id of a contact.
+            id: format!("people-{}", raw.id),
+            name: if name.is_empty() {
+                emails.first().cloned().unwrap_or_default()
+            } else {
+                name
+            },
+            company: text(raw.company_name),
+            job_title: text(raw.job_title),
+            emails,
+            phones: raw
+                .phones
+                .into_iter()
+                .filter_map(|phone| {
+                    let number = phone.number?.trim().to_owned();
+                    let label = match phone.kind.as_deref() {
+                        Some("Mobile") => "Mobile",
+                        Some("Home") => "Home",
+                        _ => "Work",
+                    };
+                    (!number.is_empty()).then_some((label, number))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The people that match `query`, the most relevant first.
+pub(crate) fn people_url(query: &str) -> String {
+    format!(
+        "{API}/me/people?$search={}&$top=25&$select=Id,DisplayName,CompanyName,JobTitle,ScoredEmailAddresses,Phones",
+        encode(&format!("\"{}\"", query.replace('"', " ")))
+    )
 }
 
 pub(crate) fn contact_url(id: &str) -> String {
@@ -200,6 +281,20 @@ impl OutlookMail {
         Ok(())
     }
 
+    /// The people that match `query` among those the owner works with and the directory of the
+    /// organization (`/me/people`), the most relevant first. Entries have `people-` ids.
+    pub async fn search_people(&self, query: &str) -> Result<Vec<Contact>> {
+        let page = self
+            .get_page_with::<RawPerson>(&people_url(query), None, PEOPLE_SCOPE)
+            .await?;
+        Ok(page
+            .items
+            .into_iter()
+            .map(Contact::from_person)
+            .filter(|person| !person.name.is_empty())
+            .collect())
+    }
+
     /// The owner's contacts by name, and whether the book was longer than what was read.
     pub async fn contacts(&self) -> Result<(Vec<Contact>, bool)> {
         let mut contacts = Vec::new();
@@ -288,6 +383,33 @@ mod tests {
         assert!(crate::mail::ensure_outlook_url(&url).is_ok(), "{url}");
         assert!(url.starts_with("https://outlook.office.com/api/v2.0/me/contacts/"));
         assert!(!url["https://outlook.office.com/api/v2.0/me/contacts/".len()..].contains('/'));
+    }
+
+    #[test]
+    fn a_person_of_the_directory_has_a_prefixed_id_and_typed_phones() {
+        let page = MailPage::<RawPerson>::parse(json!({"value": [
+            {"Id": "p1", "DisplayName": " Ann Example ", "CompanyName": "Example Ltd",
+             "JobTitle": "Buyer",
+             "ScoredEmailAddresses": [{"Address": "ann@example.test", "RelevanceScore": 9}, {"Address": " "}],
+             "Phones": [{"Type": "Mobile", "Number": "+39 333"}, {"Type": "Business", "Number": "+39 02"},
+                        {"Type": "Home", "Number": ""}]},
+            {"Id": "p2", "ScoredEmailAddresses": [{"Address": "bob@example.test"}]},
+        ]}))
+        .unwrap();
+        let list: Vec<Contact> = page.items.into_iter().map(Contact::from_person).collect();
+        assert_eq!(list[0].id, "people-p1");
+        assert_eq!(list[0].emails, ["ann@example.test"]);
+        assert_eq!(
+            list[0].phones,
+            [
+                ("Mobile", "+39 333".to_owned()),
+                ("Work", "+39 02".to_owned())
+            ]
+        );
+        assert_eq!(list[1].name, "bob@example.test");
+        let url = people_url("ann \"x\"");
+        assert!(crate::mail::ensure_outlook_url(&url).is_ok(), "{url}");
+        assert!(url.contains("$search=%22ann%20%20x%20%22"), "{url}");
     }
 
     #[test]

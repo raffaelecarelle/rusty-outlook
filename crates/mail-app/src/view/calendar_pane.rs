@@ -402,6 +402,10 @@ impl MailView {
                     }
                     changed = true;
                 }
+                CalendarAnswer::Directory(query, result) => {
+                    self.directory_read(&query, result);
+                    changed = true;
+                }
                 CalendarAnswer::ContactCreated(result) => {
                     self.contact_created(result);
                     changed = true;

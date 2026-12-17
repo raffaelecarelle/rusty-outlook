@@ -187,7 +187,7 @@ impl MailView {
     }
 
     /// The contact is in the book (new or changed): the list shows it, sorted, and it opens.
-    fn contact_saved(&mut self, id: String, contact: NewContact) {
+    pub(super) fn contact_saved(&mut self, id: String, contact: NewContact) {
         let saved = contact.into_contact(id.clone());
         match self.people.iter_mut().find(|person| person.id == id) {
             Some(person) => *person = saved,
@@ -200,6 +200,13 @@ impl MailView {
 
     /// The answer to the creation of the contact of the form.
     pub(super) fn contact_created(&mut self, result: Result<String, String>) {
+        // A person of the directory added from the detail: no form is open.
+        if self.contact_form.is_none() {
+            if let (Some(contact), Ok(id)) = (self.directory_adding.take(), result) {
+                self.contact_saved(id, contact);
+            }
+            return;
+        }
         let Some(form) = &mut self.contact_form else {
             return;
         };

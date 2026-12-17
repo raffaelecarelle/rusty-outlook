@@ -64,6 +64,12 @@ enum Command {
     /// Outlook: reads the contacts with `OutlookMail::contacts`. Read only; prints counts and how
     /// many have a name, an address, a company, a phone; never a name or an address.
     ContactsList,
+    /// Outlook: searches `/me/people` (contacts and directory) for a word with
+    /// `OutlookMail::search_people`. Read only; prints how many came back and how many have a
+    /// name, an address, a company, a phone; never a name or an address.
+    PeopleSearch {
+        word: String,
+    },
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -138,6 +144,8 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::CalendarCreateCheck { .. }
             | Command::CalendarList
             | Command::ContactsList
+            | Command::PeopleSearch { .. }
+            | Command::PeopleSearch { .. }
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -162,6 +170,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::CalendarCreateCheck { .. }
         | Command::CalendarList
         | Command::ContactsList
+        | Command::PeopleSearch { .. }
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -531,6 +540,17 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             println!("with a body: {with_body}");
             println!("with a meeting link in the body: {with_link}");
             println!("with the owner's answer: {with_answer}");
+        }
+        Command::PeopleSearch { word } => {
+            let mail = graph::OutlookMail::new(session);
+            let list = mail.search_people(&word).await?;
+            let count =
+                |has: &dyn Fn(&graph::Contact) -> bool| list.iter().filter(|c| has(c)).count();
+            println!("people found: {}", list.len());
+            println!("with an address: {}", count(&|c| !c.emails.is_empty()));
+            println!("with a company: {}", count(&|c| !c.company.is_empty()));
+            println!("with a job title: {}", count(&|c| !c.job_title.is_empty()));
+            println!("with a phone: {}", count(&|c| !c.phones.is_empty()));
         }
         Command::ContactsList => {
             let mail = graph::OutlookMail::new(session);
