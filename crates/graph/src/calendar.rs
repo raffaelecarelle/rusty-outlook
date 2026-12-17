@@ -4,7 +4,7 @@ use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
 use crate::error::Result;
-use crate::mail::{API, CALENDAR_SCOPE, MailRecipient, OutlookMail, encode};
+use crate::mail::{API, CALENDAR_SCOPE, MailAddress, MailBody, MailRecipient, OutlookMail, encode};
 
 /// Pages followed for one range of days; a week holds far fewer events than `PAGE * PAGES`.
 const PAGES: usize = 5;
@@ -59,6 +59,58 @@ pub struct CalendarEvent {
     pub show_as: Option<String>,
 }
 
+/// The answer of one invitee (or of the mailbox owner): `None`, `Organizer`, `Accepted`,
+/// `TentativelyAccepted`, `Declined` or `NotResponded`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ResponseStatus {
+    #[serde(default)]
+    pub response: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Attendee {
+    pub email_address: MailAddress,
+    /// `Required`, `Optional` or `Resource`.
+    #[serde(default, rename = "Type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub status: Option<ResponseStatus>,
+}
+
+/// One event in full: what the week view lists plus who is invited and what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct EventDetail {
+    pub id: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    pub start: EventTime,
+    pub end: EventTime,
+    #[serde(default)]
+    pub is_all_day: bool,
+    #[serde(default)]
+    pub location: Option<EventLocation>,
+    #[serde(default)]
+    pub organizer: Option<MailRecipient>,
+    #[serde(default)]
+    pub show_as: Option<String>,
+    #[serde(default)]
+    pub attendees: Vec<Attendee>,
+    #[serde(default)]
+    pub body: Option<MailBody>,
+    /// What the mailbox owner answered.
+    #[serde(default)]
+    pub response_status: Option<ResponseStatus>,
+    #[serde(default)]
+    pub is_organizer: Option<bool>,
+}
+
+pub(crate) fn event_url(id: &str) -> String {
+    format!("{API}/me/events/{}", encode(id))
+}
+
 /// Events of `from..to` with recurrences expanded, oldest first.
 pub(crate) fn calendar_view_url(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
     let at = |time: DateTime<Utc>| encode(&time.to_rfc3339_opts(SecondsFormat::Secs, true));
@@ -70,6 +122,24 @@ pub(crate) fn calendar_view_url(from: DateTime<Utc>, to: DateTime<Utc>) -> Strin
 }
 
 impl OutlookMail {
+    /// One event with its attendees and body.
+    pub async fn event(&self, id: &str) -> Result<EventDetail> {
+        let url = event_url(id);
+        crate::mail::ensure_outlook_url(&url)?;
+        let mut request = session::Request::get(url);
+        request
+            .headers
+            .push(("Prefer".to_owned(), PREFER_UTC.to_owned()));
+        let answer = self
+            .session
+            .send(
+                request,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+            )
+            .await?;
+        Ok(serde_json::from_value(answer.body)?)
+    }
+
     /// The events that touch `from..to`, recurrences expanded (`calendarview`).
     pub async fn events(
         &self,
@@ -114,6 +184,45 @@ mod tests {
             url.contains("endDateTime=2026-12-21T00%3A00%3A00Z"),
             "{url}"
         );
+        assert!(crate::mail::ensure_outlook_url(&url).is_ok());
+    }
+
+    #[test]
+    fn an_event_in_full_has_its_attendees_and_the_answer_of_each() {
+        let detail: EventDetail = serde_json::from_value(json!({
+            "Id": "e1", "Subject": "Planning", "IsOrganizer": false,
+            "Start": {"DateTime": "2026-12-17T09:00:00.0000000", "TimeZone": "UTC"},
+            "End": {"DateTime": "2026-12-17T10:00:00.0000000", "TimeZone": "UTC"},
+            "ResponseStatus": {"Response": "Accepted", "Time": "2026-12-01T08:00:00Z"},
+            "Attendees": [
+                {"Type": "Required", "Status": {"Response": "Accepted"},
+                 "EmailAddress": {"Name": "Ann", "Address": "ann@example.test"}},
+                {"Type": "Optional", "EmailAddress": {"Address": "bob@example.test"}}
+            ],
+            "Body": {"ContentType": "HTML", "Content": "<p>Agenda</p>"}
+        }))
+        .unwrap();
+        assert_eq!(detail.attendees.len(), 2);
+        assert_eq!(detail.attendees[0].kind.as_deref(), Some("Required"));
+        assert_eq!(
+            detail.attendees[0]
+                .status
+                .as_ref()
+                .and_then(|s| s.response.as_deref()),
+            Some("Accepted")
+        );
+        assert!(detail.attendees[1].status.is_none());
+        assert_eq!(
+            detail.response_status.unwrap().response.as_deref(),
+            Some("Accepted")
+        );
+        assert_eq!(detail.body.unwrap().content, "<p>Agenda</p>");
+        let url = event_url("AAMk/x=");
+        assert!(
+            url.starts_with("https://outlook.office.com/api/v2.0/me/events/AAMk"),
+            "{url}"
+        );
+        assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
         assert!(crate::mail::ensure_outlook_url(&url).is_ok());
     }
 

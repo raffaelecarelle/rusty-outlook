@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use graph::{CalendarEvent, MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail};
+use graph::{
+    CalendarEvent, EventDetail, MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail,
+};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -35,8 +37,16 @@ pub struct OpenedDraft {
 pub type Opened = Arc<Mutex<Option<Result<OpenedDraft, String>>>>;
 /// The last server search: its query, and the ids found or why it failed.
 pub type Found = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
-/// The events of the last range asked for (keyed by its start), or why they could not be read.
-pub type Calendar = Arc<Mutex<Option<(DateTime<Utc>, Result<Vec<CalendarEvent>, String>)>>>;
+/// What the sync thread read for the Calendar tab, or why it could not.
+pub enum CalendarAnswer {
+    /// The events of the range that starts at this instant.
+    Week(DateTime<Utc>, Result<Vec<CalendarEvent>, String>),
+    /// One event in full, by id.
+    Detail(String, Result<EventDetail, String>),
+}
+
+/// Answers for the Calendar tab, oldest first; the window takes them all at each tick.
+pub type Calendar = Arc<Mutex<Vec<CalendarAnswer>>>;
 /// The file attachments of the messages opened so far, by message id.
 pub type Attachments = Arc<Mutex<HashMap<String, Vec<MailAttachment>>>>;
 
@@ -60,6 +70,8 @@ impl Target {
 pub enum Request {
     /// Read the events of this range; the answer lands in the `Calendar`.
     Events(DateTime<Utc>, DateTime<Utc>),
+    /// Read this event in full (attendees, body); the answer lands in the `Calendar`.
+    EventDetail(String),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -189,6 +201,7 @@ async fn serve(
         let (mut wanted_folder, mut wanted_body, mut wanted_search, mut wanted_draft) =
             (None, None, None, None);
         let mut wanted_events = None;
+        let mut wanted_detail = None;
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -204,6 +217,7 @@ async fn serve(
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Search(query) => wanted_search = Some(query),
                 Request::Events(from, to) => wanted_events = Some((from, to)),
+                Request::EventDetail(id) => wanted_detail = Some(id),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -273,7 +287,13 @@ async fn serve(
                 .await
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
-                *calendar = Some((from, result));
+                calendar.push(CalendarAnswer::Week(from, result));
+            }
+        }
+        if let Some(id) = wanted_detail {
+            let result = mail.event(&id).await.map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Detail(id, result));
             }
         }
         if let Some(query) = wanted_search {

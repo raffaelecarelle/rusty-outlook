@@ -22,7 +22,7 @@ use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
 use crate::{attachment, compose};
-use calendar_pane::CalendarState;
+use calendar_pane::{CalendarState, DetailState};
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -134,6 +134,9 @@ pub struct MailView {
     events: Vec<crate::calendar::Event>,
     calendar_state: CalendarState,
     calendar_slot: Calendar,
+    /// The event whose detail panel is open (index into `events`) and what it shows.
+    selected_event: Option<usize>,
+    event_detail: DetailState,
     /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
     pending: Option<Pending>,
     opening: bool,
@@ -181,7 +184,9 @@ impl MailView {
             week: crate::calendar::monday_of(Local::now().date_naive()),
             events: Vec::new(),
             calendar_state: CalendarState::Idle,
-            calendar_slot: Arc::new(Mutex::new(None)),
+            calendar_slot: Arc::new(Mutex::new(Vec::new())),
+            selected_event: None,
+            event_detail: DetailState::Loading,
             pending: None,
             opening: false,
             ready_draft: None,
@@ -2169,7 +2174,7 @@ mod tests {
         use crate::sync::Request;
 
         cx.update(gpui_kit::init);
-        let calendar = Arc::new(Mutex::new(None));
+        let calendar = Arc::new(Mutex::new(Vec::new()));
         let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let (view, cx) = cx.add_window_view(|window, cx| {
             MailView::new(
@@ -2229,14 +2234,26 @@ mod tests {
             organizer: None,
             show_as: None,
         };
-        *calendar.lock().unwrap() = Some((from, Ok(vec![event("old")])));
+        calendar
+            .lock()
+            .unwrap()
+            .push(crate::sync::CalendarAnswer::Week(
+                from,
+                Ok(vec![event("old")]),
+            ));
         view.update(cx, |view, cx| view.tick(false, cx));
         assert!(view.read_with(cx, |view, _| view.events.is_empty()));
 
         // The answer for this week shows; a cancelled event does not.
         let mut cancelled = event("gone");
         cancelled.is_cancelled = true;
-        *calendar.lock().unwrap() = Some((next_from, Ok(vec![event("here"), cancelled])));
+        calendar
+            .lock()
+            .unwrap()
+            .push(crate::sync::CalendarAnswer::Week(
+                next_from,
+                Ok(vec![event("here"), cancelled]),
+            ));
         view.update(cx, |view, cx| view.tick(false, cx));
         view.read_with(cx, |view, _| {
             assert_eq!(view.events.len(), 1);
@@ -2246,7 +2263,13 @@ mod tests {
 
         // A failure shows its reason.
         view.update(cx, |view, cx| view.show_week(monday, cx));
-        *calendar.lock().unwrap() = Some((from, Err("no token".into())));
+        calendar
+            .lock()
+            .unwrap()
+            .push(crate::sync::CalendarAnswer::Week(
+                from,
+                Err("no token".into()),
+            ));
         view.update(cx, |view, cx| view.tick(false, cx));
         assert!(view.read_with(cx, |view, _| matches!(
             &view.calendar_state,
@@ -2255,7 +2278,114 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn clicking_an_event_asks_for_it_in_full_and_shows_only_its_own_answer(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::Duration;
+        use graph::{CalendarEvent, EventDetail, EventTime};
+
+        use super::calendar_pane::DetailState;
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let monday = view.read_with(cx, |view, _| view.week);
+        let (from, _) = crate::calendar::range(monday);
+        let time = |hours: i64| EventTime {
+            date_time: (from + Duration::hours(hours))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        let event = |id: &str, hours: i64| CalendarEvent {
+            id: id.into(),
+            subject: Some(id.into()),
+            start: time(hours),
+            end: time(hours + 1),
+            is_all_day: false,
+            is_cancelled: false,
+            location: None,
+            organizer: None,
+            show_as: None,
+        };
+        let detail = |id: &str, body: &str| -> EventDetail {
+            serde_json::from_value(serde_json::json!({
+                "Id": id,
+                "Start": {"DateTime": "2026-12-14T09:00:00.0000000", "TimeZone": "UTC"},
+                "End": {"DateTime": "2026-12-14T10:00:00.0000000", "TimeZone": "UTC"},
+                "Body": {"ContentType": "Text", "Content": body}
+            }))
+            .unwrap()
+        };
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![event("first", 10), event("second", 12)]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+
+        // Clicking the second event asks for exactly that event, and the panel waits.
+        view.update(cx, |view, cx| view.select_event(1, cx));
+        match requests.try_recv() {
+            Ok(Request::EventDetail(id)) => assert_eq!(id, "second"),
+            _ => panic!("expected an EventDetail request"),
+        }
+        assert!(view.read_with(cx, |view, _| view.event_detail == DetailState::Loading));
+
+        // The answer for the event that was clicked before is dropped; the right one shows.
+        calendar.lock().unwrap().push(CalendarAnswer::Detail(
+            "first".into(),
+            Ok(detail("first", "wrong")),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.event_detail == DetailState::Loading));
+        calendar.lock().unwrap().push(CalendarAnswer::Detail(
+            "second".into(),
+            Ok(detail("second", "right")),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| match &view.event_detail {
+            DetailState::Ready(detail) => assert_eq!(detail.body, "right"),
+            _ => panic!("expected the detail to be ready"),
+        });
+
+        // A failure shows its reason, and moving to another week closes the panel.
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Detail("first".into(), Err("gone".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.event_detail,
+            DetailState::Failed(error) if error == "gone"
+        )));
+        view.update(cx, |view, cx| {
+            view.show_week(monday + Duration::days(7), cx)
+        });
+        assert!(view.read_with(cx, |view, _| view.selected_event.is_none()));
+    }
+
+    #[gpui_kit::test]
     fn the_demo_calendar_fills_the_week_without_a_server(cx: &mut TestAppContext) {
+        use super::calendar_pane::DetailState;
+
         cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
             MailView::new(
@@ -2275,6 +2405,12 @@ mod tests {
             assert!(!view.events.is_empty());
             assert!(view.calendar_state == super::calendar_pane::CalendarState::Ready);
         });
+        // Without a server a click shows the synthetic detail at once.
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.event_detail,
+            DetailState::Ready(_)
+        )));
     }
 
     #[gpui_kit::test]

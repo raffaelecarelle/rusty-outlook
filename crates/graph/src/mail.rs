@@ -377,7 +377,7 @@ pub fn draft_patch_body(mail: &NewMail) -> Value {
 
 /// Outlook mail for one signed-in Outlook web session (`SessionConfig::for_outlook`).
 pub struct OutlookMail {
-    session: Session,
+    pub(crate) session: Session,
 }
 
 impl OutlookMail {

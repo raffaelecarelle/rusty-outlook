@@ -463,6 +463,37 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 .windows(2)
                 .all(|pair| pair[0].start.utc() <= pair[1].start.utc());
             println!("oldest first: {sorted}");
+            // The same events in full, a few at most: counts only, no names or text.
+            let (mut read, mut with_attendees, mut with_body, mut with_link, mut with_answer) =
+                (0, 0, 0, 0, 0);
+            let mut failed = 0;
+            for event in events.iter().take(5) {
+                match mail.event(&event.id).await {
+                    Ok(detail) => {
+                        read += 1;
+                        with_attendees += usize::from(!detail.attendees.is_empty());
+                        with_body += usize::from(
+                            detail.body.as_ref().is_some_and(|b| !b.content.is_empty()),
+                        );
+                        with_link += usize::from(detail.body.as_ref().is_some_and(|b| {
+                            b.content.contains("teams.microsoft.com/l/meetup-join")
+                                || b.content.contains("zoom.us/j/")
+                        }));
+                        with_answer += usize::from(
+                            detail
+                                .response_status
+                                .as_ref()
+                                .is_some_and(|r| r.response.is_some()),
+                        );
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            println!("events read in full: {read} (failed: {failed})");
+            println!("with attendees: {with_attendees}");
+            println!("with a body: {with_body}");
+            println!("with a meeting link in the body: {with_link}");
+            println!("with the owner's answer: {with_answer}");
         }
         Command::MailForwardCheck => {
             let mail = graph::OutlookMail::new(session);

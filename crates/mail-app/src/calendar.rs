@@ -1,7 +1,7 @@
 //! The week of the calendar: events in local time and where they go on the grid.
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
-use graph::CalendarEvent;
+use graph::{CalendarEvent, EventDetail};
 
 /// How an event shows on the calendar of its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub enum ShowAs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
+    /// The server's id, to ask for the event in full.
+    pub id: String,
     pub title: String,
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
@@ -36,6 +38,7 @@ impl Event {
                 .map(|utc| utc.with_timezone(&Local).naive_local())
         };
         Some(Event {
+            id: event.id.clone(),
             title: event
                 .subject
                 .clone()
@@ -58,6 +61,110 @@ impl Event {
             },
         })
     }
+}
+
+/// One invitee with the answer, as a word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitee {
+    pub name: String,
+    pub response: &'static str,
+    pub optional: bool,
+}
+
+/// An event in full, as the detail panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Detail {
+    pub organizer: String,
+    /// The answer of the mailbox owner.
+    pub response: &'static str,
+    pub attendees: Vec<Invitee>,
+    pub body: String,
+    /// The link that joins the online meeting, when the text holds one.
+    pub link: Option<String>,
+}
+
+/// Longest body shown; the rest is cut.
+const BODY_LIMIT: usize = 3000;
+
+fn response_word(response: Option<&str>) -> &'static str {
+    match response {
+        Some("Accepted") => "Accepted",
+        Some("TentativelyAccepted") => "Tentative",
+        Some("Declined") => "Declined",
+        Some("Organizer") => "Organizer",
+        _ => "No response",
+    }
+}
+
+impl Detail {
+    pub fn from_server(event: &EventDetail) -> Detail {
+        let name = |address: &graph::MailAddress| {
+            address
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| address.address.clone())
+                .unwrap_or_default()
+        };
+        let raw = event.body.as_ref().map_or("", |body| body.content.as_str());
+        let text = event
+            .body
+            .as_ref()
+            .map(|body| crate::body::to_text(&body.content_type, &body.content))
+            .unwrap_or_default();
+        Detail {
+            organizer: event
+                .organizer
+                .as_ref()
+                .map(|organizer| name(&organizer.email_address))
+                .unwrap_or_default(),
+            response: response_word(
+                event
+                    .response_status
+                    .as_ref()
+                    .and_then(|status| status.response.as_deref()),
+            ),
+            attendees: event
+                .attendees
+                .iter()
+                .map(|attendee| Invitee {
+                    name: name(&attendee.email_address),
+                    response: response_word(
+                        attendee
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.response.as_deref()),
+                    ),
+                    optional: attendee.kind.as_deref() == Some("Optional"),
+                })
+                .collect(),
+            body: text.trim().chars().take(BODY_LIMIT).collect(),
+            link: meeting_link(raw),
+        }
+    }
+}
+
+/// The first link of `text` that joins an online meeting (Teams or Zoom), if any. The text may be
+/// HTML, so a link ends at a quote, an angle bracket or a space, and `&amp;` is one `&`.
+pub fn meeting_link(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(start) = rest.find("https://") {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let link = tail[..end].replace("&amp;", "&");
+        let after = &link["https://".len()..];
+        let (host, path) = after.split_once('/').unwrap_or((after, ""));
+        let zoom = (host == "zoom.us" || host.ends_with(".zoom.us")) && path.starts_with("j/");
+        let teams = (host == "teams.microsoft.com" && path.starts_with("l/meetup-join/"))
+            || (host == "teams.live.com" && path.starts_with("meet/"));
+        if zoom || teams {
+            return Some(link);
+        }
+        rest = &tail["https://".len()..];
+    }
+    None
 }
 
 /// The Monday of the week that holds `date`.
@@ -200,6 +307,7 @@ mod tests {
 
     fn timed(date: NaiveDate, from: (u32, u32), to: (u32, u32)) -> Event {
         Event {
+            id: "e".into(),
             title: "x".into(),
             start: date.and_hms_opt(from.0, from.1, 0).unwrap(),
             end: date.and_hms_opt(to.0, to.1, 0).unwrap(),
@@ -296,5 +404,73 @@ mod tests {
         let days = (to - from).num_hours();
         // A clock change inside the week makes it 167 or 169 hours.
         assert!((167..=169).contains(&days), "{days}");
+    }
+
+    #[test]
+    fn a_meeting_link_is_found_in_html_and_other_links_are_not_one() {
+        let html = r#"<p>Hi <a href="https://example.test/x">site</a></p>
+            <a href="https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0?context=%7b%22Tid%22%7d&amp;x=1">Join</a>"#;
+        assert_eq!(
+            meeting_link(html).as_deref(),
+            Some(
+                "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc/0?context=%7b%22Tid%22%7d&x=1"
+            )
+        );
+        assert_eq!(
+            meeting_link("call https://us02web.zoom.us/j/12345?pwd=a now").as_deref(),
+            Some("https://us02web.zoom.us/j/12345?pwd=a")
+        );
+        assert_eq!(
+            meeting_link("https://teams.live.com/meet/9 ok").as_deref(),
+            Some("https://teams.live.com/meet/9")
+        );
+        // The right path on the wrong host, a look-alike host, and no link at all.
+        assert_eq!(meeting_link("https://evil.test/l/meetup-join/x"), None);
+        assert_eq!(
+            meeting_link("https://teams.microsoft.com.evil.test/l/meetup-join/x"),
+            None
+        );
+        assert_eq!(meeting_link("https://teams.microsoft.com/other"), None);
+        assert_eq!(meeting_link("nothing here"), None);
+    }
+
+    #[test]
+    fn a_detail_names_people_by_name_or_address_and_words_the_answers() {
+        let detail: EventDetail = serde_json::from_value(serde_json::json!({
+            "Id": "e1", "Subject": "Plan",
+            "Start": {"DateTime": "2026-12-17T09:00:00.0000000", "TimeZone": "UTC"},
+            "End": {"DateTime": "2026-12-17T10:00:00.0000000", "TimeZone": "UTC"},
+            "Organizer": {"EmailAddress": {"Name": "Ann", "Address": "ann@example.test"}},
+            "ResponseStatus": {"Response": "TentativelyAccepted"},
+            "Attendees": [
+                {"Type": "Required", "Status": {"Response": "Declined"},
+                 "EmailAddress": {"Name": "Bob", "Address": "bob@example.test"}},
+                {"Type": "Optional", "EmailAddress": {"Address": "cy@example.test"}}
+            ],
+            "Body": {"ContentType": "HTML",
+                     "Content": "<p>Agenda</p><a href=\"https://us02web.zoom.us/j/1\">z</a>"}
+        }))
+        .unwrap();
+        let detail = Detail::from_server(&detail);
+        assert_eq!(detail.organizer, "Ann");
+        assert_eq!(detail.response, "Tentative");
+        assert_eq!(
+            detail.attendees[0],
+            Invitee {
+                name: "Bob".into(),
+                response: "Declined",
+                optional: false
+            }
+        );
+        assert_eq!(
+            detail.attendees[1],
+            Invitee {
+                name: "cy@example.test".into(),
+                response: "No response",
+                optional: true
+            }
+        );
+        assert!(detail.body.starts_with("Agenda"));
+        assert_eq!(detail.link.as_deref(), Some("https://us02web.zoom.us/j/1"));
     }
 }

@@ -108,6 +108,7 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
             .unwrap_or_default()
     };
     let timed = |title: &str, start, end, location: &str, show_as| Event {
+        id: format!("demo-event-{title}-{start}"),
         title: title.into(),
         start,
         end,
@@ -181,6 +182,7 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
         ),
         timed("Retro", at(4, 11, 0), at(4, 12, 0), "Room 4", ShowAs::Busy),
         Event {
+            id: "demo-event-holiday".into(),
             title: "Company holiday".into(),
             start: at(4, 0, 0),
             end: at(5, 0, 0),
@@ -189,4 +191,32 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
             show_as: ShowAs::Oof,
         },
     ]
+}
+
+/// A synthetic detail for a demo event.
+pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
+    use crate::calendar::{Detail, Invitee};
+
+    let invitee = |name: &str, response, optional| Invitee {
+        name: name.into(),
+        response,
+        optional,
+    };
+    Detail {
+        organizer: "Ann Example".into(),
+        response: "Accepted",
+        attendees: vec![
+            invitee("Ann Example", "Organizer", false),
+            invitee("Bob Sample", "Accepted", false),
+            invitee("Cy Placeholder", "Tentative", false),
+            invitee("Dee Demo", "No response", true),
+            invitee("Eli Fixture", "Declined", true),
+        ],
+        body: format!(
+            "This is demo text for \"{}\".\n\nAgenda\n- Status\n- Open questions\n- Next steps",
+            event.title
+        ),
+        link: (event.location == "Teams")
+            .then(|| "https://teams.microsoft.com/l/meetup-join/demo".to_owned()),
+    }
 }

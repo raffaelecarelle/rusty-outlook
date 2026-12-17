@@ -3,7 +3,8 @@
 use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::*;
-use crate::calendar::{self, Event, ShowAs};
+use crate::calendar::{self, Detail, Event, ShowAs};
+use crate::sync::CalendarAnswer;
 
 /// The grid shows these hours; events outside them are cut at its edges.
 // ponytail: working hours only (no scrolling to a night shift); the REST API has the hours.
@@ -13,6 +14,9 @@ const HOUR_HEIGHT: f32 = 52.;
 const GUTTER: f32 = 56.;
 /// Smallest height of an event block, so a short one stays readable.
 const MIN_BLOCK: f32 = 20.;
+const PANEL_WIDTH: f32 = 380.;
+/// Attendees listed in the panel; the rest is counted.
+const ATTENDEES_SHOWN: usize = 12;
 
 /// What the week on screen is doing.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +24,14 @@ pub enum CalendarState {
     Idle,
     Loading,
     Ready,
+    Failed(String),
+}
+
+/// What the detail panel of the selected event holds.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DetailState {
+    Loading,
+    Ready(Detail),
     Failed(String),
 }
 
@@ -61,11 +73,12 @@ impl MailView {
     pub(super) fn show_week(&mut self, monday: NaiveDate, cx: &mut Context<Self>) {
         self.week = monday;
         self.events.clear();
+        self.selected_event = None;
         match &self.wanted {
             Some(wanted) => {
                 let (from, to) = calendar::range(monday);
                 if let Ok(mut slot) = self.calendar_slot.lock() {
-                    *slot = None;
+                    slot.clear();
                 }
                 if wanted.send(Request::Events(from, to)).is_ok() {
                     self.calendar_state = CalendarState::Loading;
@@ -88,31 +101,64 @@ impl MailView {
         cx.notify();
     }
 
-    /// Takes the answer for the week on screen; true when something changed.
+    /// Takes the answers the sync thread left; true when something changed.
     pub(super) fn poll_calendar(&mut self) -> bool {
-        if self.calendar_state != CalendarState::Loading {
-            return false;
-        }
-        let answer = self
+        let answers: Vec<CalendarAnswer> = self
             .calendar_slot
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        let Some((from, result)) = answer else {
-            return false;
-        };
-        // An answer for another week (the user moved on) is dropped.
-        if from != calendar::range(self.week).0 {
-            return false;
-        }
-        match result {
-            Ok(events) => {
-                self.events = events.iter().filter_map(Event::from_server).collect();
-                self.calendar_state = CalendarState::Ready;
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        let mut changed = false;
+        for answer in answers {
+            match answer {
+                // An answer for another week (the user moved on) is dropped.
+                CalendarAnswer::Week(from, result)
+                    if self.calendar_state == CalendarState::Loading
+                        && from == calendar::range(self.week).0 =>
+                {
+                    match result {
+                        Ok(events) => {
+                            self.events = events.iter().filter_map(Event::from_server).collect();
+                            self.calendar_state = CalendarState::Ready;
+                        }
+                        Err(error) => self.calendar_state = CalendarState::Failed(error),
+                    }
+                    changed = true;
+                }
+                // Likewise for an event that is no longer the one on show.
+                CalendarAnswer::Detail(id, result)
+                    if self
+                        .selected_event
+                        .and_then(|index| self.events.get(index))
+                        .is_some_and(|event| event.id == id) =>
+                {
+                    self.event_detail = match result {
+                        Ok(detail) => DetailState::Ready(Detail::from_server(&detail)),
+                        Err(error) => DetailState::Failed(error),
+                    };
+                    changed = true;
+                }
+                _ => {}
             }
-            Err(error) => self.calendar_state = CalendarState::Failed(error),
         }
-        true
+        changed
+    }
+
+    /// Opens the detail panel of `events[index]` and asks for the event in full.
+    pub(super) fn select_event(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(event) = self.events.get(index) else {
+            return;
+        };
+        self.selected_event = Some(index);
+        match &self.wanted {
+            Some(wanted) => {
+                self.event_detail = DetailState::Loading;
+                let _ = wanted.send(Request::EventDetail(event.id.clone()));
+            }
+            // Demo mode has no server.
+            None => self.event_detail = DetailState::Ready(crate::demo::detail(event)),
+        }
+        cx.notify();
     }
 
     pub(super) fn calendar_pane(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -245,6 +291,14 @@ impl MailView {
                                 .px(px(2.))
                                 .child(
                                     div()
+                                        .id(format!("allday-{}", span.event))
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let index = span.event;
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_event(index, cx)
+                                            })
+                                        })
                                         .size_full()
                                         .px(px(8.))
                                         .rounded(px(4.))
@@ -327,6 +381,14 @@ impl MailView {
                             };
                             Some(
                                 div()
+                                    .id(format!("event-{}-{}", block.event, block.day))
+                                    .cursor_pointer()
+                                    .on_click({
+                                        let index = block.event;
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.select_event(index, cx)
+                                        })
+                                    })
                                     .absolute()
                                     .top(px(top))
                                     .h(px(block_height))
@@ -375,31 +437,269 @@ impl MailView {
         });
         let body = h_flex().child(gutter).children(columns);
 
-        v_flex()
+        let main = v_flex().flex_1().min_w_0().h_full().child(toolbar).child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .mr(px(8.))
+                .mb(px(8.))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(theme::surface())
+                .child(day_heads)
+                .child(all_day)
+                .child(
+                    div()
+                        .id("calendar-grid")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body),
+                ),
+        );
+        let panel = self
+            .selected_event
+            .and_then(|index| self.events.get(index))
+            .map(|event| self.event_panel(event, cx));
+        div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(toolbar)
+            .child(main)
+            .children(panel)
+            .into_any_element()
+    }
+
+    /// The panel of one event over the right of the week: what the list knows at once, the rest
+    /// when the event in full arrives.
+    fn event_panel(&self, event: &Event, cx: &mut Context<Self>) -> Div {
+        let (_, edge) = event_colors(event.show_as);
+        let row = |label: &'static str, value: String| {
+            h_flex()
+                .gap(px(10.))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .w(px(92.))
+                        .flex_none()
+                        .text_color(theme::text_muted())
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let show_as = match event.show_as {
+            ShowAs::Busy => "Busy",
+            ShowAs::Tentative => "Tentative",
+            ShowAs::Free => "Free",
+            ShowAs::Oof => "Out of office",
+            ShowAs::Elsewhere => "Working elsewhere",
+        };
+        let mut content = v_flex()
+            .gap(px(8.))
+            .child(row("When", event_when(event)))
+            .when(!event.location.is_empty(), |content| {
+                content.child(row("Where", event.location.clone()))
+            })
+            .child(row("Show as", show_as.to_owned()));
+        match &self.event_detail {
+            DetailState::Loading => {
+                content = content.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child("Loading…"),
+                );
+            }
+            DetailState::Failed(error) => {
+                content = content.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::color(0xd13438))
+                        .child(format!("Could not read the event: {error}")),
+                );
+            }
+            DetailState::Ready(detail) => {
+                content = content
+                    .when(!detail.organizer.is_empty(), |content| {
+                        content.child(row("Organizer", detail.organizer.clone()))
+                    })
+                    .child(row("Your response", detail.response.to_owned()));
+                if let Some(link) = detail.link.clone() {
+                    content = content.child(
+                        h_flex()
+                            .id("event-join")
+                            .mt(px(4.))
+                            .h(px(32.))
+                            .px(px(14.))
+                            .gap(px(8.))
+                            .items_center()
+                            .self_start()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(theme::color(BLUE_FILL))
+                            .text_color(white())
+                            .hover(|button| button.opacity(0.9))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                app_base::open_link::open_url(cx, &link)
+                            }))
+                            .child(ic(IconName::Calendar, 16., white()))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Join online meeting"),
+                            ),
+                    );
+                }
+                if !detail.attendees.is_empty() {
+                    content = content.child(
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child(format!("Attendees ({})", detail.attendees.len())),
+                    );
+                    for invitee in detail.attendees.iter().take(ATTENDEES_SHOWN) {
+                        let name = if invitee.optional {
+                            format!("{} (optional)", invitee.name)
+                        } else {
+                            invitee.name.clone()
+                        };
+                        content = content.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .text_size(px(13.))
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .text_color(theme::text_muted())
+                                        .child(invitee.response),
+                                ),
+                        );
+                    }
+                    if detail.attendees.len() > ATTENDEES_SHOWN {
+                        content = content.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "and {} more",
+                                    detail.attendees.len() - ATTENDEES_SHOWN
+                                )),
+                        );
+                    }
+                }
+                if !detail.body.is_empty() {
+                    content = content.child(
+                        div()
+                            .mt(px(8.))
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .text_size(px(13.))
+                            .text_color(theme::text_soft())
+                            .child(detail.body.clone()),
+                    );
+                }
+            }
+        }
+        div()
+            .absolute()
+            .top(px(44.))
+            .bottom(px(8.))
+            .right(px(8.))
+            .w(px(PANEL_WIDTH))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::surface_raised())
+            .overflow_hidden()
             .child(
                 v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .mr(px(8.))
-                    .mb(px(8.))
-                    .rounded(px(10.))
-                    .overflow_hidden()
-                    .bg(theme::surface())
-                    .child(day_heads)
-                    .child(all_day)
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_start()
+                            .gap(px(8.))
+                            .p(px(16.))
+                            .border_l_4()
+                            .border_color(theme::color(edge))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(event.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("event-close")
+                                    .size(px(28.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|button| button.bg(theme::row_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_event = None;
+                                        cx.notify();
+                                    }))
+                                    .child(ic(IconName::X, 14., theme::text_muted())),
+                            ),
+                    )
                     .child(
                         div()
-                            .id("calendar-grid")
+                            .id("event-scroll")
                             .flex_1()
                             .min_h_0()
+                            .px(px(16.))
+                            .pb(px(16.))
                             .overflow_y_scrollbar()
-                            .child(body),
+                            .child(content),
                     ),
             )
-            .into_any_element()
+    }
+}
+
+/// "Thu 17 Dec · 09:00 – 10:30", with the end day when the event runs past midnight.
+fn event_when(event: &Event) -> String {
+    let day = |time: chrono::NaiveDateTime| time.format("%a %-d %b").to_string();
+    if event.all_day {
+        let mut last = event.end.date();
+        if event.end.time() == chrono::NaiveTime::MIN {
+            last -= Duration::days(1);
+        }
+        if last > event.start.date() {
+            format!(
+                "{} – {} · All day",
+                day(event.start),
+                last.format("%a %-d %b")
+            )
+        } else {
+            format!("{} · All day", day(event.start))
+        }
+    } else if event.end.date() == event.start.date() {
+        format!(
+            "{} · {} – {}",
+            day(event.start),
+            event.start.format("%H:%M"),
+            event.end.format("%H:%M")
+        )
+    } else {
+        format!(
+            "{} {} – {} {}",
+            day(event.start),
+            event.start.format("%H:%M"),
+            day(event.end),
+            event.end.format("%H:%M")
+        )
     }
 }

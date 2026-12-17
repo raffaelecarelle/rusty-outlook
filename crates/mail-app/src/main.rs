@@ -199,7 +199,7 @@ fn main() {
     let attachments = Arc::new(Mutex::new(HashMap::new()));
     let found = Arc::new(Mutex::new(None));
     let opened = Arc::new(Mutex::new(None));
-    let calendar = Arc::new(Mutex::new(None));
+    let calendar = Arc::new(Mutex::new(Vec::new()));
     let shared = Shared {
         status: status.clone(),
         bodies: bodies.clone(),
