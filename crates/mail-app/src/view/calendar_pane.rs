@@ -402,6 +402,18 @@ impl MailView {
                     }
                     changed = true;
                 }
+                CalendarAnswer::ContactCreated(result) => {
+                    self.contact_created(result);
+                    changed = true;
+                }
+                CalendarAnswer::ContactUpdated(id, result) => {
+                    self.contact_updated(&id, result);
+                    changed = true;
+                }
+                CalendarAnswer::ContactDeleted(id, result) => {
+                    self.contact_deleted(&id, result);
+                    changed = true;
+                }
                 CalendarAnswer::People(result) => {
                     self.contacts_read(result);
                     changed = true;

@@ -55,6 +55,10 @@ pub enum CalendarAnswer {
     Updated(String, Result<(), String>),
     /// An event was deleted (its id) or not.
     Deleted(String, Result<(), String>),
+    /// A contact was created (its id), changed or deleted (the id), or not.
+    ContactCreated(Result<String, String>),
+    ContactUpdated(String, Result<(), String>),
+    ContactDeleted(String, Result<(), String>),
     /// The calendars to pick from, or why they could not be listed.
     List(Result<CalendarCatalog, String>),
     /// One of the calendars asked for (its index in the list) could not be read.
@@ -102,6 +106,11 @@ pub enum Request {
     /// Change the title, times and place of this event; the answer lands as `Updated`.
     /// The guest list goes too when it is `Some`.
     UpdateEvent(String, NewEvent, Option<Vec<graph::Guest>>),
+    /// Creates a contact.
+    CreateContact(graph::NewContact),
+    /// Changes the contact with this id.
+    UpdateContact(String, graph::NewContact),
+    DeleteContact(String),
     /// Moves a timed event to other times (start, end), changing nothing else.
     RescheduleEvent(String, DateTime<Utc>, DateTime<Utc>),
     /// Sync this folder next.
@@ -261,6 +270,7 @@ async fn serve(
         let mut wanted_deleted = Vec::new();
         let mut wanted_updated = Vec::new();
         let mut wanted_moved = Vec::new();
+        let mut contact_writes = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -284,6 +294,9 @@ async fn serve(
                 Request::DeleteEvent(id) => wanted_deleted.push(id),
                 Request::UpdateEvent(id, event, guests) => wanted_updated.push((id, event, guests)),
                 Request::RescheduleEvent(id, start, end) => wanted_moved.push((id, start, end)),
+                request @ (Request::CreateContact(_)
+                | Request::UpdateContact(..)
+                | Request::DeleteContact(_)) => contact_writes.push(request),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -396,6 +409,33 @@ async fn serve(
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::Updated(id, result));
+            }
+        }
+        for request in contact_writes {
+            let answer = match request {
+                Request::CreateContact(contact) => CalendarAnswer::ContactCreated(
+                    mail.create_contact(&contact)
+                        .await
+                        .map_err(|error| error.to_string()),
+                ),
+                Request::UpdateContact(id, contact) => {
+                    let result = mail
+                        .update_contact(&id, &contact)
+                        .await
+                        .map_err(|error| error.to_string());
+                    CalendarAnswer::ContactUpdated(id, result)
+                }
+                Request::DeleteContact(id) => {
+                    let result = mail
+                        .delete_contact(&id)
+                        .await
+                        .map_err(|error| error.to_string());
+                    CalendarAnswer::ContactDeleted(id, result)
+                }
+                _ => continue,
+            };
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(answer);
             }
         }
         for (id, start, end) in wanted_moved {

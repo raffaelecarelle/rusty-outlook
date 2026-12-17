@@ -108,6 +108,8 @@ impl MailView {
                     .when(!active, |row| row.hover(|row| row.bg(theme::row_hover())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_person = Some(id.clone());
+                        this.contact_delete = DeleteState::Idle;
+                        this.contact_form = None;
                         cx.notify();
                     }))
                     .child(avatar(&person.name, 32.))
@@ -145,30 +147,54 @@ impl MailView {
                     )),
             );
         }
-        let list = v_flex()
-            .w(px(LIST_WIDTH))
-            .h_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(16.))
-                    .pt(px(12.))
-                    .pb(px(4.))
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("People"),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(16.))
-                    .h(px(18.))
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .child(status),
-            )
-            .child(rows);
+        let list =
+            v_flex()
+                .w(px(LIST_WIDTH))
+                .h_full()
+                .flex_none()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .px(px(16.))
+                        .pt(px(12.))
+                        .pb(px(4.))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("People"),
+                        )
+                        .child(
+                            h_flex()
+                                .id("contact-new")
+                                .h(px(28.))
+                                .px(px(12.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(theme::color(BLUE_FILL))
+                                .text_color(white())
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|button| button.opacity(0.9))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_contact(window, cx)
+                                }))
+                                .child("New contact"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(16.))
+                        .h(px(18.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child(status),
+                )
+                .child(rows);
         h_flex()
             .flex_1()
             .h_full()
@@ -181,7 +207,10 @@ impl MailView {
             .bg(theme::surface())
             .child(list)
             .child(div().w(px(1.)).h_full().bg(theme::border()))
-            .child(self.person_detail(selected, cx))
+            .child(match self.contact_form_panel(cx) {
+                Some(form) => form,
+                None => self.person_detail(selected, cx).into_any_element(),
+            })
             .into_any_element()
     }
 
@@ -245,6 +274,78 @@ impl MailView {
                             ),
                     ),
             );
+        let red = theme::color(0xd13438);
+        let confirm = self.contact_delete == DeleteState::Confirm;
+        let sending = self.contact_delete == DeleteState::Sending;
+        detail = detail.child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    h_flex()
+                        .id("contact-edit")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .hover(|button| button.bg(theme::row_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| this.edit_person(window, cx)))
+                        .child("Edit"),
+                )
+                .child(
+                    h_flex()
+                        .id("contact-delete")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(red)
+                        .text_size(px(13.))
+                        .when(!confirm, |button| button.text_color(red))
+                        .when(confirm, |button| button.bg(red).text_color(white()))
+                        .when(sending, |button| button.opacity(0.5))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_person(cx)))
+                        .child(if sending {
+                            "Deleting…"
+                        } else if confirm {
+                            "Yes, delete"
+                        } else {
+                            "Delete"
+                        }),
+                )
+                .when(confirm, |row| {
+                    row.child(
+                        h_flex()
+                            .id("contact-keep")
+                            .h(px(30.))
+                            .px(px(12.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .hover(|button| button.bg(theme::row_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.contact_delete = DeleteState::Idle;
+                                cx.notify();
+                            }))
+                            .child("Keep"),
+                    )
+                }),
+        );
+        if let DeleteState::Failed(error) = &self.contact_delete {
+            detail = detail.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(red)
+                    .child(format!("Could not delete the contact: {error}")),
+            );
+        }
         for (index, address) in person.emails.iter().enumerate() {
             let to = address.clone();
             detail = detail.child(

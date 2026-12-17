@@ -24,7 +24,7 @@ pub use calendar::{
 };
 pub use client::{BATCH_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};
-pub use contacts::Contact;
+pub use contacts::{Contact, NewContact};
 pub use error::{Error, Result};
 pub use files::{
     DOWNLOAD_CHUNK_BYTES, DriveFolder, Recipient, SharedFile, UPLOAD_CHUNK_BYTES,

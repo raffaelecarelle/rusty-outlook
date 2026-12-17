@@ -3,6 +3,7 @@
 //! mirrors Teams.
 
 mod calendar_pane;
+mod contact_form;
 mod event_form;
 mod people_pane;
 
@@ -142,6 +143,9 @@ pub struct MailView {
     people_more: bool,
     people_search: Entity<InputState>,
     selected_person: Option<String>,
+    /// The contact being written, and where the deletion of the one on show stands.
+    contact_form: Option<contact_form::ContactForm>,
+    contact_delete: DeleteState,
     _people_search: Subscription,
     /// The Monday of the week the calendar shows, its events and what the server said.
     week: chrono::NaiveDate,
@@ -228,6 +232,8 @@ impl MailView {
             people_more: false,
             people_search,
             selected_person: None,
+            contact_form: None,
+            contact_delete: DeleteState::Idle,
             _people_search: people_subscription,
             week: crate::calendar::monday_of(Local::now().date_naive()),
             calendar_view: calendar_pane::CalendarView::Week,
@@ -4027,6 +4033,175 @@ mod tests {
                 form.date.read(cx).date().start(),
                 Some(day + Duration::days(1))
             );
+        });
+    }
+
+    #[test]
+    fn a_contact_form_names_the_contact_after_its_address_and_checks_what_it_cannot_save() {
+        use super::contact_form::new_contact;
+
+        let ann = new_contact(
+            " Ann Example ",
+            "Example Ltd",
+            "",
+            "ann@example.test, ann2@example.test",
+            "+39 02 000, +39 02 111,",
+            " +39 333 000 ",
+            "",
+        )
+        .unwrap();
+        assert_eq!(ann.name, "Ann Example");
+        assert_eq!(ann.emails.len(), 2);
+        assert_eq!(ann.work_phones, ["+39 02 000", "+39 02 111"]);
+        assert_eq!(ann.mobile_phone, "+39 333 000");
+        // Only an address: it names the contact; nothing at all, or a bad address, is refused.
+        assert_eq!(
+            new_contact("", "", "", "bob@example.test", "", "", "")
+                .unwrap()
+                .name,
+            "bob@example.test"
+        );
+        assert_eq!(
+            new_contact("", "", "", "", "", "", "").unwrap_err(),
+            "Add a name"
+        );
+        assert!(new_contact("Bob", "", "", "not an address", "", "", "").is_err());
+    }
+
+    #[gpui_kit::test]
+    fn contacts_are_created_changed_and_deleted_and_the_list_follows_the_answers(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{DeleteState, Section};
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_people(cx));
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::People(Ok((Vec::new(), false))));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+
+        // A new contact: nothing goes out with an empty form; a filled one goes once.
+        cx.update(|window, app| view.update(app, |view, cx| view.open_new_contact(window, cx)));
+        view.update(cx, |view, cx| view.save_contact(cx));
+        assert!(requests.try_recv().is_err());
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.contact_form.as_ref().unwrap();
+                form.name
+                    .update(cx, |input, cx| input.set_value("Zed Last", window, cx));
+                form.emails.update(cx, |input, cx| {
+                    input.set_value("zed@example.test", window, cx)
+                });
+            })
+        });
+        view.update(cx, |view, cx| view.save_contact(cx));
+        match requests.try_recv() {
+            Ok(Request::CreateContact(contact)) => {
+                assert_eq!(contact.name, "Zed Last");
+                assert_eq!(contact.emails, ["zed@example.test"]);
+            }
+            _ => panic!("expected a CreateContact request"),
+        }
+        view.update(cx, |view, cx| view.save_contact(cx));
+        assert!(requests.try_recv().is_err(), "a second click sends nothing");
+
+        // The server's id puts it in the list, selected, and closes the form.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::ContactCreated(Ok("c1".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.contact_form.is_none());
+            assert_eq!(view.selected_person.as_deref(), Some("c1"));
+            assert_eq!(view.people.len(), 1);
+            assert_eq!(view.people[0].emails, ["zed@example.test"]);
+        });
+
+        // Edit: the form starts from the contact; a refusal keeps it open with the reason.
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_person(window, cx)));
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.contact_form.as_ref().unwrap();
+                assert_eq!(form.editing.as_deref(), Some("c1"));
+                assert_eq!(form.name.read(cx).value().as_ref(), "Zed Last");
+                form.mobile
+                    .update(cx, |input, cx| input.set_value("+39 333 000", window, cx));
+            })
+        });
+        view.update(cx, |view, cx| view.save_contact(cx));
+        match requests.try_recv() {
+            Ok(Request::UpdateContact(id, contact)) => {
+                assert_eq!(id, "c1");
+                assert_eq!(contact.mobile_phone, "+39 333 000");
+            }
+            _ => panic!("expected an UpdateContact request"),
+        }
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::ContactUpdated(
+                "c1".into(),
+                Err("no right".into()),
+            ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let form = view.contact_form.as_ref().unwrap();
+            assert!(!form.sending);
+            assert_eq!(form.error.as_deref(), Some("no right"));
+        });
+        view.update(cx, |view, cx| view.save_contact(cx));
+        while requests.try_recv().is_ok() {}
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::ContactUpdated("c1".into(), Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.contact_form.is_none());
+            assert_eq!(
+                view.people[0].phones,
+                [("Mobile", "+39 333 000".to_owned())]
+            );
+        });
+
+        // Delete needs a second click, then the list drops it when the server says so.
+        view.update(cx, |view, cx| view.delete_person(cx));
+        assert!(requests.try_recv().is_err());
+        assert!(view.read_with(cx, |view, _| view.contact_delete == DeleteState::Confirm));
+        view.update(cx, |view, cx| view.delete_person(cx));
+        match requests.try_recv() {
+            Ok(Request::DeleteContact(id)) => assert_eq!(id, "c1"),
+            _ => panic!("expected a DeleteContact request"),
+        }
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::ContactDeleted("c1".into(), Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.people.is_empty() && view.selected_person.is_none());
+            assert!(view.section == Section::People);
         });
     }
 
