@@ -325,6 +325,9 @@ pub struct FormText<'a> {
     pub location: &'a str,
     pub attendees: &'a str,
     pub body: &'a str,
+    /// A whole-day event: only the dates count, `date` to `until` (as typed, inclusive).
+    pub all_day: bool,
+    pub until: &'a str,
 }
 
 pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
@@ -338,18 +341,34 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         NaiveTime::parse_from_str(text.trim(), "%H:%M")
             .map_err(|_| format!("The {what} time must look like 09:30"))
     };
-    let at = |time: NaiveTime| {
+    let at = |day: NaiveDate, time: NaiveTime| {
         Local
-            .from_local_datetime(&date.and_time(time))
+            .from_local_datetime(&day.and_time(time))
             .earliest()
             .map(|local| local.with_timezone(&Utc))
             .ok_or_else(|| "That time does not exist on that day".to_owned())
     };
-    let start = at(time(form.start, "start")?)?;
-    let end = at(time(form.end, "end")?)?;
-    if end <= start {
-        return Err("The end must be after the start".into());
-    }
+    let (start, end) = if form.all_day {
+        // The days from `date` to `until`, both included: from the first midnight to the one
+        // after the last.
+        let until = NaiveDate::parse_from_str(form.until.trim(), "%Y-%m-%d")
+            .map_err(|_| "The last day must look like 2026-12-18".to_owned())?;
+        if until < date {
+            return Err("The last day must not be before the first".into());
+        }
+        let midnight = NaiveTime::MIN;
+        (
+            at(date, midnight)?,
+            at(until + Duration::days(1), midnight)?,
+        )
+    } else {
+        let start = at(date, time(form.start, "start")?)?;
+        let end = at(date, time(form.end, "end")?)?;
+        if end <= start {
+            return Err("The end must be after the start".into());
+        }
+        (start, end)
+    };
     Ok(NewEvent {
         subject: title.to_owned(),
         start,
@@ -357,6 +376,7 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         location: form.location.trim().to_owned(),
         attendees: crate::compose::optional_recipients(form.attendees)?,
         body: form.body.trim().to_owned(),
+        all_day: form.all_day,
     })
 }
 
@@ -718,6 +738,8 @@ mod tests {
             location: " Room 1 ",
             attendees: "ann@example.test; bob@example.test",
             body: "Agenda\n",
+            all_day: false,
+            until: "",
         }
     }
 
@@ -918,6 +940,45 @@ mod tests {
             "an invitation from someone else tells nobody"
         );
         assert!(detail(false, 2).can_respond && !detail(true, 2).can_respond);
+    }
+
+    #[test]
+    fn a_whole_day_form_runs_from_midnight_to_the_midnight_after_its_last_day() {
+        let back = |time: DateTime<Utc>| {
+            time.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        };
+        let event = new_event(&FormText {
+            all_day: true,
+            until: "2026-12-20",
+            // The times are ignored for a whole-day event.
+            start: "nonsense",
+            ..form()
+        })
+        .unwrap();
+        assert!(event.all_day);
+        assert_eq!(back(event.start), "2026-12-18 00:00");
+        assert_eq!(back(event.end), "2026-12-21 00:00");
+        let one = new_event(&FormText {
+            all_day: true,
+            until: "2026-12-18",
+            ..form()
+        })
+        .unwrap();
+        assert_eq!(back(one.end), "2026-12-19 00:00");
+        for (until, message) in [
+            ("2026-12-17", "The last day must not be before the first"),
+            ("soon", "The last day must look like 2026-12-18"),
+        ] {
+            let error = new_event(&FormText {
+                all_day: true,
+                until,
+                ..form()
+            })
+            .unwrap_err();
+            assert_eq!(error, message);
+        }
     }
 
     #[test]

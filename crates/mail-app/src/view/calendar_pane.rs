@@ -987,7 +987,7 @@ impl MailView {
                     let sending = self.delete_state == DeleteState::Sending;
                     let red = theme::color(0xd13438);
                     // Only an event of the owner's, at set times, can be changed from here.
-                    let can_edit = !detail.can_respond && !event.all_day && !event.cancelled;
+                    let can_edit = !detail.can_respond && !event.cancelled;
                     let edit = h_flex()
                         .id("event-edit")
                         .h(px(30.))

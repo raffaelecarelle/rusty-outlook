@@ -3365,14 +3365,6 @@ mod tests {
         view.update(cx, |view, cx| view.tick(false, cx));
         while requests.try_recv().is_ok() {}
 
-        // An all-day event is not edited from here.
-        let all_day = view.read_with(cx, |view, _| {
-            view.events.iter().position(|event| event.all_day).unwrap()
-        });
-        view.update(cx, |view, cx| view.select_event(all_day, cx));
-        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
-        assert!(view.read_with(cx, |view, _| view.event_form.is_none()));
-
         // The form starts from the event; only the title changes.
         let timed = view.read_with(cx, |view, _| {
             view.events.iter().position(|event| !event.all_day).unwrap()
@@ -3484,6 +3476,141 @@ mod tests {
         match requests.try_recv() {
             Ok(Request::Events(a, _, _)) => assert_eq!(a, from),
             _ => panic!("expected the week to be read again"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_whole_day_event_is_edited_by_its_dates_and_a_new_one_can_be_whole_day(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::{Duration, Local, NaiveDate};
+        use graph::{CalendarEvent, EventTime};
+
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let monday = view.read_with(cx, |view, _| view.week);
+        let (from, _) = crate::calendar::range(monday);
+        let time = |days: i64| EventTime {
+            date_time: (from + Duration::days(days))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        // Two whole days from Monday: the end is the midnight after Tuesday.
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![CalendarEvent {
+                id: "off".into(),
+                subject: Some("Off".into()),
+                start: time(0),
+                end: time(2),
+                is_all_day: true,
+                is_cancelled: false,
+                location: None,
+                organizer: None,
+                show_as: None,
+                calendar: 0,
+            }]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        let full: graph::EventDetail = serde_json::from_value(serde_json::json!({
+            "Id": "off", "IsOrganizer": true, "IsAllDay": true,
+            "Start": {"DateTime": time(0).date_time, "TimeZone": "UTC"},
+            "End": {"DateTime": time(2).date_time, "TimeZone": "UTC"},
+        }))
+        .unwrap();
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Detail("off".into(), Ok(full)));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+
+        // The form opens whole-day, from Monday to Tuesday, and saves the same days.
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
+        view.read_with(cx, |view, cx| {
+            let form = view
+                .event_form
+                .as_ref()
+                .expect("a whole-day event opens the form");
+            assert!(form.all_day);
+            assert_eq!(form.date.read(cx).date().start(), Some(monday));
+            assert_eq!(
+                form.until.read(cx).date().start(),
+                Some(monday + Duration::days(1))
+            );
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::UpdateEvent(id, changed, guests)) => {
+                assert_eq!(id, "off");
+                assert!(changed.all_day && guests.is_none());
+                let day =
+                    |time: chrono::DateTime<chrono::Utc>| time.with_timezone(&Local).naive_local();
+                assert_eq!(day(changed.start), monday.and_hms_opt(0, 0, 0).unwrap());
+                assert_eq!(
+                    day(changed.end),
+                    (monday + Duration::days(2)).and_hms_opt(0, 0, 0).unwrap()
+                );
+            }
+            _ => panic!("expected an UpdateEvent request"),
+        }
+
+        // A new whole-day event: only the days are read, the times are not.
+        view.update(cx, |view, cx| view.event_form = None);
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_event_form(window, cx);
+                let form = view.event_form.as_mut().unwrap();
+                form.all_day = true;
+                form.title
+                    .update(cx, |input, cx| input.set_value("Trip", window, cx));
+                let day = NaiveDate::from_ymd_opt(2027, 1, 12).unwrap();
+                form.set_when(
+                    day,
+                    chrono::NaiveTime::MIN,
+                    chrono::NaiveTime::MIN,
+                    window,
+                    cx,
+                );
+                form.until.update(cx, |picker, cx| {
+                    picker.set_date(day + Duration::days(2), window, cx)
+                });
+            })
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::CreateEvent(event, _)) => {
+                assert!(event.all_day);
+                let end = event.end.with_timezone(&Local).naive_local();
+                assert_eq!(
+                    end,
+                    NaiveDate::from_ymd_opt(2027, 1, 15)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                );
+            }
+            _ => panic!("expected a CreateEvent request"),
         }
     }
 

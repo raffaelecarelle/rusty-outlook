@@ -123,18 +123,55 @@ pub struct NewEvent {
     /// Addresses to invite; the server sends them the invitation when the event is saved.
     pub attendees: Vec<String>,
     pub body: String,
+    /// A whole-day event: `start` is the local midnight that opens its first day and `end` the
+    /// local midnight after its last.
+    pub all_day: bool,
 }
 
 fn utc_text(time: DateTime<Utc>) -> serde_json::Value {
     json!({ "DateTime": time.format("%Y-%m-%dT%H:%M:%S").to_string(), "TimeZone": "UTC" })
 }
 
+/// The IANA name of the machine's time zone (`Europe/Rome`), from the `/etc/localtime` link;
+/// `UTC` when it cannot be read.
+// ponytail: Linux only, like the app; a whole-day event needs midnights in a named zone.
+fn local_zone() -> String {
+    std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|target| {
+            let target = target.to_string_lossy().into_owned();
+            target
+                .split_once("zoneinfo/")
+                .map(|(_, name)| name.to_owned())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "UTC".into())
+}
+
+/// `Start` and `End` of an event. A whole-day one is the local dates at midnight in the machine's
+/// zone, the form the server wants; any other is the instants in UTC.
+fn when_json(event: &NewEvent, zone: &str) -> (serde_json::Value, serde_json::Value) {
+    if event.all_day {
+        let day = |time: DateTime<Utc>| {
+            let date = time.with_timezone(&chrono::Local).date_naive();
+            json!({ "DateTime": format!("{date}T00:00:00"), "TimeZone": zone })
+        };
+        (day(event.start), day(event.end))
+    } else {
+        (utc_text(event.start), utc_text(event.end))
+    }
+}
+
 pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
+    let (start, end) = when_json(event, &local_zone());
     let mut body = json!({
         "Subject": event.subject,
-        "Start": utc_text(event.start),
-        "End": utc_text(event.end),
+        "Start": start,
+        "End": end,
     });
+    if event.all_day {
+        body["IsAllDay"] = json!(true);
+    }
     if !event.location.is_empty() {
         body["Location"] = json!({ "DisplayName": event.location });
     }
@@ -163,10 +200,12 @@ pub struct Guest {
 /// flattened). The guests go only with `guests`: a PATCH of `Attendees` replaces the whole list, and
 /// the server sends invitations to the added and cancellations to the removed.
 pub(crate) fn update_event_body(event: &NewEvent, guests: Option<&[Guest]>) -> serde_json::Value {
+    let (start, end) = when_json(event, &local_zone());
     let mut body = json!({
         "Subject": event.subject,
-        "Start": utc_text(event.start),
-        "End": utc_text(event.end),
+        "IsAllDay": event.all_day,
+        "Start": start,
+        "End": end,
         // An empty name clears the place.
         "Location": { "DisplayName": event.location },
     });
@@ -535,6 +574,45 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_day_event_goes_as_midnight_dates_in_the_named_zone() {
+        use chrono::{Local, TimeZone};
+
+        let midnight = |day: u32| {
+            Local
+                .with_ymd_and_hms(2026, 12, day, 0, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let event = NewEvent {
+            subject: "Off".into(),
+            start: midnight(18),
+            end: midnight(20),
+            location: String::new(),
+            attendees: Vec::new(),
+            body: String::new(),
+            all_day: true,
+        };
+        let (start, end) = when_json(&event, "Europe/Rome");
+        assert_eq!(
+            start,
+            json!({"DateTime": "2026-12-18T00:00:00", "TimeZone": "Europe/Rome"})
+        );
+        assert_eq!(
+            end,
+            json!({"DateTime": "2026-12-20T00:00:00", "TimeZone": "Europe/Rome"})
+        );
+        assert_eq!(new_event_body(&event)["IsAllDay"], json!(true));
+        assert_eq!(update_event_body(&event, None)["IsAllDay"], json!(true));
+        // A timed event keeps UTC instants and sets no flag when created.
+        let timed = NewEvent {
+            all_day: false,
+            ..event
+        };
+        assert!(new_event_body(&timed).get("IsAllDay").is_none());
+        assert_eq!(when_json(&timed, "x").0["TimeZone"], json!("UTC"));
+    }
+
+    #[test]
     fn each_source_has_its_own_encoded_view_url() {
         let from = Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
         let to = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
@@ -642,6 +720,7 @@ mod tests {
             location: String::new(),
             attendees: Vec::new(),
             body: String::new(),
+            all_day: false,
         };
         assert_eq!(
             new_event_body(&event),
@@ -688,11 +767,13 @@ mod tests {
             location: String::new(),
             attendees: vec!["ann@example.test".into()],
             body: "kept out".into(),
+            all_day: false,
         };
         assert_eq!(
             update_event_body(&update, None),
             json!({
                 "Subject": "Plan",
+                "IsAllDay": false,
                 "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
                 "End": {"DateTime": "2026-12-18T10:00:00", "TimeZone": "UTC"},
                 "Location": {"DisplayName": ""},

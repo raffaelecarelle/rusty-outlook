@@ -13,6 +13,10 @@ use crate::sync::Request;
 pub(super) struct EventForm {
     pub(super) title: Entity<InputState>,
     pub(super) date: Entity<DatePickerState>,
+    /// A whole-day event: only `date` and `until` count and the times are hidden.
+    pub(super) all_day: bool,
+    /// The last day of a whole-day event.
+    pub(super) until: Entity<DatePickerState>,
     pub(super) start: Entity<TimeFieldState>,
     pub(super) end: Entity<TimeFieldState>,
     pub(super) location: Entity<InputState>,
@@ -75,7 +79,7 @@ impl MailView {
                 kind: invitee.kind.clone(),
             })
             .collect();
-        if let Some(event) = event.filter(|event| !event.all_day) {
+        if let Some(event) = event {
             self.open_form(Some((event, guests)), window, cx);
         }
     }
@@ -133,11 +137,22 @@ impl MailView {
             NaiveTime::parse_from_str(&start, "%H:%M").unwrap_or_default(),
             NaiveTime::parse_from_str(&end, "%H:%M").unwrap_or_default(),
         );
-        let date = cx.new(|cx| {
-            let mut picker = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
-            picker.set_date(day, window, cx);
-            picker
-        });
+        // A whole-day event ends at the midnight after its last day.
+        let last = match &edit {
+            Some((event, _)) if event.all_day => {
+                (event.end - chrono::Duration::days(1)).date().max(day)
+            }
+            _ => day,
+        };
+        let picker = |value: NaiveDate, cx: &mut Context<Self>, window: &mut Window| {
+            cx.new(|cx| {
+                let mut picker = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
+                picker.set_date(value, window, cx);
+                picker
+            })
+        };
+        let date = picker(day, cx, window);
+        let until = picker(last, cx, window);
         let time_field = |time: NaiveTime, cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| {
                 let mut field = TimeFieldState::new(window, cx);
@@ -169,6 +184,8 @@ impl MailView {
         self.event_form = Some(EventForm {
             title,
             date,
+            all_day: edit.as_ref().is_some_and(|(event, _)| event.all_day),
+            until,
             start,
             end,
             location,
@@ -197,6 +214,13 @@ impl MailView {
             .unwrap_or_default();
         let clock =
             |field: &Entity<TimeFieldState>| field.read(cx).time().format("%H:%M").to_string();
+        let until = form
+            .until
+            .read(cx)
+            .date()
+            .start()
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
         let (title, start, end) = (text(&form.title), clock(&form.start), clock(&form.end));
         let (location, attendees) = (text(&form.location), text(&form.attendees));
         let body = form.body.read(cx).value().to_string();
@@ -208,6 +232,8 @@ impl MailView {
             location: &location,
             attendees: &attendees,
             body: &body,
+            all_day: form.all_day,
+            until: &until,
         })
     }
 
@@ -269,7 +295,7 @@ impl MailView {
                     title: event.subject,
                     start: event.start.with_timezone(&Local).naive_local(),
                     end: event.end.with_timezone(&Local).naive_local(),
-                    all_day: false,
+                    all_day: event.all_day,
                     location: event.location,
                     show_as: ShowAs::Busy,
                     calendar: index,
@@ -308,6 +334,7 @@ impl MailView {
                     demo.title = event.subject;
                     demo.start = event.start.with_timezone(&Local).naive_local();
                     demo.end = event.end.with_timezone(&Local).naive_local();
+                    demo.all_day = event.all_day;
                     demo.location = event.location;
                 }
                 self.selected_event = None;
@@ -472,6 +499,7 @@ impl MailView {
                         .when(!editing, |panel| {
                             panel.child(field("Calendar", self.calendar_choice(form.calendar, cx)))
                         })
+                        .child(field("All day", self.all_day_choice(form.all_day, cx)))
                         .child(field(
                             "Date",
                             DatePicker::new(&form.date)
@@ -479,11 +507,23 @@ impl MailView {
                                 .appearance(false)
                                 .into_any_element(),
                         ))
-                        .child(field(
-                            "From",
-                            TimeField::new(&form.start).into_any_element(),
-                        ))
-                        .child(field("To", TimeField::new(&form.end).into_any_element()))
+                        .when(form.all_day, |panel| {
+                            panel.child(field(
+                                "Until",
+                                DatePicker::new(&form.until)
+                                    .cleanable(false)
+                                    .appearance(false)
+                                    .into_any_element(),
+                            ))
+                        })
+                        .when(!form.all_day, |panel| {
+                            panel
+                                .child(field(
+                                    "From",
+                                    TimeField::new(&form.start).into_any_element(),
+                                ))
+                                .child(field("To", TimeField::new(&form.end).into_any_element()))
+                        })
                         .child(field("Where", plain(&form.location)))
                         .child(field("Invite", plain(&form.attendees)))
                         // ponytail: the description is set on a new event, not edited.
@@ -550,6 +590,34 @@ impl MailView {
                             }))
                             .child(div().truncate().child(entry.name.clone()))
                     }),
+            )
+            .into_any_element()
+    }
+
+    /// The switch between a timed and a whole-day event.
+    fn all_day_choice(&self, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let color = theme::color(BLUE_FILL);
+        h_flex()
+            .py(px(2.))
+            .child(
+                h_flex()
+                    .id("event-all-day")
+                    .h(px(24.))
+                    .px(px(10.))
+                    .items_center()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(color)
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(on, |chip| chip.bg(color).text_color(white()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(form) = &mut this.event_form {
+                            form.all_day = !form.all_day;
+                            cx.notify();
+                        }
+                    }))
+                    .child(if on { "On" } else { "Off" }),
             )
             .into_any_element()
     }
