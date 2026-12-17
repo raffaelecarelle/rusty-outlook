@@ -4,7 +4,7 @@
 use scraper::{Html, Node};
 
 /// Longest body kept, in characters.
-// ponytail: truncated, not paged; add "show more" if long mails matter.
+// ponytail: cut at this length with a note; the view pages what is kept ("Show more").
 const LIMIT: usize = 100_000;
 
 pub fn to_text(content_type: &str, content: &str) -> String {
@@ -74,9 +74,10 @@ fn tidy(raw: &str) -> String {
             blank = false;
         }
     }
-    match out.char_indices().nth(LIMIT) {
-        Some((end, _)) => out.truncate(end),
-        None => {}
+    if let Some((end, _)) = out.char_indices().nth(LIMIT) {
+        out.truncate(end);
+        out.push_str("\n\n[The rest of the message is not shown]");
+        return out;
     }
     out.trim_end().to_owned()
 }
@@ -94,6 +95,15 @@ mod tests {
             to_text("HTML", html),
             "Hello big world\n\nSecond\nline\na\nb"
         );
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_cut_and_says_so() {
+        let long = "word ".repeat(40_000);
+        let text = to_text("Text", &long);
+        assert!(text.ends_with("[The rest of the message is not shown]"));
+        assert!(text.chars().count() < 100_100);
+        assert!(!to_text("Text", "short").contains("not shown"));
     }
 
     #[test]

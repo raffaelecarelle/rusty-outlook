@@ -32,6 +32,8 @@ pub struct OpenedDraft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
+    /// The draft was formatted (HTML): the body above is its text, and saving keeps only that.
+    pub was_html: bool,
 }
 
 /// The draft asked for by the last Edit, or why it could not be read.
@@ -595,7 +597,8 @@ async fn search(mail: &OutlookMail, store: &Store, query: &str) -> Result<Vec<St
 }
 
 /// What the composer needs of a draft: addresses, subject and the body as plain text.
-// ponytail: an HTML draft becomes plain text here, and saving it again keeps only the text.
+// ponytail: an HTML draft becomes plain text here, and saving it again keeps only the text; the
+// composer says so (`was_html`) instead of editing HTML.
 fn opened_draft(message: &MailMessage) -> OpenedDraft {
     let addresses = |list: &[MailRecipient]| -> Vec<String> {
         list.iter()
@@ -613,6 +616,10 @@ fn opened_draft(message: &MailMessage) -> OpenedDraft {
             .as_ref()
             .map(|body| body::to_text(&body.content_type, &body.content))
             .unwrap_or_default(),
+        was_html: message
+            .body
+            .as_ref()
+            .is_some_and(|body| body.content_type.eq_ignore_ascii_case("html")),
     }
 }
 
@@ -639,5 +646,11 @@ mod tests {
         assert_eq!(draft.cc, ["b@example.test"]);
         assert_eq!(draft.bcc, ["c@example.test"]);
         assert_eq!(draft.body, "Hello\n\nthere");
+        assert!(draft.was_html);
+        let plain: MailMessage = serde_json::from_value(
+            json!({"Id": "d2", "Body": {"ContentType": "Text", "Content": "x"}}),
+        )
+        .unwrap();
+        assert!(!opened_draft(&plain).was_html);
     }
 }

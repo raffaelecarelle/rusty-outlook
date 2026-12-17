@@ -29,6 +29,8 @@ use calendar_pane::{CalendarState, CalendarView, DeleteState, DetailState, Respo
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
+/// Lines of a body shown at first and added by each "Show more".
+const BODY_LINES: usize = 1500;
 const TITLE_BAR_HEIGHT: f32 = 48.;
 const SEARCH_WIDTH: f32 = 470.;
 const RAIL_WIDTH: f32 = 56.;
@@ -189,6 +191,8 @@ pub struct MailView {
     compose: Option<Compose>,
     /// How many messages of the open folder the list reads.
     limit: usize,
+    /// How many lines of the open message's body show; "Show more" adds a page.
+    body_lines: usize,
 }
 
 impl MailView {
@@ -274,6 +278,7 @@ impl MailView {
             ready_draft: None,
             compose: None,
             limit: LIST_LIMIT,
+            body_lines: BODY_LINES,
         };
         view.load();
         view
@@ -1065,6 +1070,7 @@ impl MailView {
         // As Outlook does: opening a message reads it.
         self.set_read(id.clone(), true, cx);
         self.selected = Some(id);
+        self.body_lines = BODY_LINES;
         cx.notify();
     }
 
@@ -1611,7 +1617,7 @@ impl MailView {
     }
 
     /// The body as lines, scrollable; the preview until the body arrives.
-    fn body(&self, message: &MailMessageRecord) -> impl IntoElement {
+    fn body(&self, message: &MailMessageRecord, cx: &mut Context<Self>) -> impl IntoElement {
         let loaded = self
             .bodies
             .lock()
@@ -1629,12 +1635,35 @@ impl MailView {
             .min_h_0()
             .overflow_y_scrollbar()
             .when(muted, |body| body.text_color(theme::text_muted()))
-            // ponytail: first 1500 lines; a virtual list if real mails need more.
+            // ponytail: the lines shown so far are plain divs; a virtual list if real mails need
+            // more than a few thousand.
             .children(
                 text.lines()
-                    .take(1500)
+                    .take(self.body_lines)
                     .map(|line| div().min_h(px(20.)).child(line.to_owned())),
             )
+            .when(text.lines().count() > self.body_lines, |body| {
+                body.child(
+                    h_flex().py(px(8.)).child(
+                        h_flex()
+                            .id("body-more")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .hover(|button| button.bg(theme::row_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.body_lines += BODY_LINES;
+                                cx.notify();
+                            }))
+                            .child("Show more"),
+                    ),
+                )
+            })
     }
 
     /// Asks the sync thread to save an attachment of the open message.
@@ -1768,7 +1797,7 @@ impl MailView {
             )
             .child(div().h(px(1.)).w_full().bg(theme::border()))
             .children(self.attachment_row(&message.id, cx))
-            .child(self.body(message))
+            .child(self.body(message, cx))
     }
 }
 
@@ -1817,6 +1846,7 @@ impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A draft asked for with Edit arrived; the composer needs the window to build its inputs.
         if let Some(draft) = self.ready_draft.take() {
+            let was_html = draft.was_html;
             if self.compose.is_none() {
                 self.start_compose(
                     Start {
@@ -1833,6 +1863,10 @@ impl Render for MailView {
                     window,
                     cx,
                 );
+                if let (true, Some(compose)) = (was_html, self.compose.as_mut()) {
+                    compose.notice =
+                        Some("This draft had formatting; saving it keeps only the text".into());
+                }
             }
         }
         if let Some(pending) = &self.pending {
@@ -2220,6 +2254,7 @@ mod tests {
             bcc: Vec::new(),
             subject: "Plan".into(),
             body: "First lines".into(),
+            was_html: true,
         }));
         view.update(cx, |view, cx| view.tick(false, cx));
         cx.run_until_parked();
@@ -2231,8 +2266,16 @@ mod tests {
                 compose.subject.read(cx).value().to_string(),
                 compose.body.read(cx).value().to_string(),
                 compose.draft_id.clone(),
+                compose.notice.clone(),
             )
         });
+        // The draft was HTML: the composer says that saving keeps only the text.
+        assert!(
+            fields
+                .5
+                .as_deref()
+                .is_some_and(|notice| notice.contains("formatting"))
+        );
         assert_eq!(fields.0, "a@example.test, b@example.test");
         assert_eq!(fields.1, "c@example.test");
         assert_eq!(

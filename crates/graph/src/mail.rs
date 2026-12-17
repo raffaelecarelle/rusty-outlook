@@ -33,6 +33,8 @@ const SEND_SCOPE: &str = "Mail.Send";
 const PREFER_DELTA: &str = "odata.track-changes, odata.maxpagesize=100";
 const LIST_FIELDS: &str = "Id,Subject,BodyPreview,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,Importance,ConversationId,ParentFolderId,Flag,IsDraft";
 pub const MAIL_PAGE_SIZE: usize = 50;
+/// Pages of a server search followed at most.
+const SEARCH_PAGES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -468,10 +470,21 @@ impl OutlookMail {
         self.get_page(&messages_url(folder, top), None).await
     }
 
-    /// Messages of every folder that match `query` on the server (subject, body, people…).
-    // ponytail: the first page only (50 hits); the rest would follow `next_link`.
+    /// Messages of every folder that match `query` on the server (subject, body, people…): the
+    /// first `SEARCH_PAGES` pages of 50, following `next_link`.
+    // ponytail: 250 hits at most; a search that wide wants a narrower query.
     pub async fn search(&self, query: &str) -> Result<Vec<MailMessage>> {
-        Ok(self.get_page(&search_url(query), None).await?.items)
+        let mut hits = Vec::new();
+        let mut link = search_url(query);
+        for _ in 0..SEARCH_PAGES {
+            let page = self.get_page(&link, None).await?;
+            hits.extend(page.items);
+            match page.next_link {
+                Some(next) => link = next,
+                None => break,
+            }
+        }
+        Ok(hits)
     }
 
     pub async fn messages_at(&self, next_link: &str) -> Result<MailPage<MailMessage>> {
