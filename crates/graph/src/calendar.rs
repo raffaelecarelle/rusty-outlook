@@ -132,9 +132,10 @@ pub(crate) fn respond_url(id: &str, answer: Rsvp) -> String {
     format!("{}/{}", event_url(id), answer.action())
 }
 
-/// With `send_response` the organizer is told, as Outlook does by default; no comment is added.
+/// With `send_response` the organizer is told, as Outlook does by default. No `Comment` at all:
+/// the server answers 400 to any comment (even an empty one) when `SendResponse` is false.
 pub(crate) fn respond_body(send_response: bool) -> serde_json::Value {
-    json!({ "Comment": "", "SendResponse": send_response })
+    json!({ "SendResponse": send_response })
 }
 
 pub(crate) fn event_url(id: &str) -> String {
@@ -293,14 +294,8 @@ mod tests {
             assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
             assert!(crate::mail::ensure_outlook_url(&url).is_ok());
         }
-        assert_eq!(
-            respond_body(true),
-            json!({"Comment": "", "SendResponse": true})
-        );
-        assert_eq!(
-            respond_body(false),
-            json!({"Comment": "", "SendResponse": false})
-        );
+        assert_eq!(respond_body(true), json!({"SendResponse": true}));
+        assert_eq!(respond_body(false), json!({"SendResponse": false}));
     }
 
     #[test]
