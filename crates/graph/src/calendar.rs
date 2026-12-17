@@ -1,5 +1,5 @@
-//! The Outlook calendar over the Outlook REST API of the mail session: reading, and answering an
-//! invitation.
+//! The Outlook calendar over the Outlook REST API of the mail session: reading, answering an
+//! invitation and creating an event.
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use serde::Deserialize;
@@ -110,6 +110,48 @@ pub struct EventDetail {
     pub is_organizer: Option<bool>,
 }
 
+/// An event to create in the mailbox owner's own calendar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub subject: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub location: String,
+    /// Addresses to invite; the server sends them the invitation when the event is saved.
+    pub attendees: Vec<String>,
+    pub body: String,
+}
+
+fn utc_text(time: DateTime<Utc>) -> serde_json::Value {
+    json!({ "DateTime": time.format("%Y-%m-%dT%H:%M:%S").to_string(), "TimeZone": "UTC" })
+}
+
+pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
+    let mut body = json!({
+        "Subject": event.subject,
+        "Start": utc_text(event.start),
+        "End": utc_text(event.end),
+    });
+    if !event.location.is_empty() {
+        body["Location"] = json!({ "DisplayName": event.location });
+    }
+    if !event.body.is_empty() {
+        body["Body"] = json!({ "ContentType": "Text", "Content": event.body });
+    }
+    if !event.attendees.is_empty() {
+        body["Attendees"] = event
+            .attendees
+            .iter()
+            .map(|address| json!({ "EmailAddress": { "Address": address }, "Type": "Required" }))
+            .collect();
+    }
+    body
+}
+
+pub(crate) fn events_url() -> String {
+    format!("{API}/me/events")
+}
+
 /// How the mailbox owner answers an invitation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rsvp {
@@ -169,6 +211,41 @@ impl OutlookMail {
                 &url,
                 &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
                 Some(respond_body(send_response)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Creates `event` in the default calendar and returns its id. With attendees the server
+    /// sends the invitations.
+    pub async fn create_event(&self, event: &NewEvent) -> Result<String> {
+        let url = events_url();
+        crate::mail::ensure_outlook_url(&url)?;
+        let answer = self
+            .session
+            .request(
+                Method::Post,
+                &url,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+                Some(new_event_body(event)),
+            )
+            .await?;
+        answer.body["Id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| crate::error::Error::Decode("the new event has no Id".into()))
+    }
+
+    /// Deletes an event of the owner's calendar (an attendee's copy leaves the calendar).
+    pub async fn delete_event(&self, id: &str) -> Result<()> {
+        let url = event_url(id);
+        crate::mail::ensure_outlook_url(&url)?;
+        self.session
+            .request(
+                Method::Delete,
+                &url,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+                None,
             )
             .await?;
         Ok(())
@@ -276,6 +353,49 @@ mod tests {
         );
         assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
         assert!(crate::mail::ensure_outlook_url(&url).is_ok());
+    }
+
+    #[test]
+    fn a_new_event_body_has_utc_times_and_only_what_was_filled_in() {
+        use chrono::TimeZone;
+
+        let mut event = NewEvent {
+            subject: "Plan".into(),
+            start: Utc.with_ymd_and_hms(2026, 12, 18, 9, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap(),
+            location: String::new(),
+            attendees: Vec::new(),
+            body: String::new(),
+        };
+        assert_eq!(
+            new_event_body(&event),
+            json!({
+                "Subject": "Plan",
+                "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
+                "End": {"DateTime": "2026-12-18T09:30:00", "TimeZone": "UTC"},
+            })
+        );
+        event.location = "Room 1".into();
+        event.body = "Agenda".into();
+        event.attendees = vec!["ann@example.test".into(), "bob@example.test".into()];
+        let body = new_event_body(&event);
+        assert_eq!(body["Location"], json!({"DisplayName": "Room 1"}));
+        assert_eq!(
+            body["Body"],
+            json!({"ContentType": "Text", "Content": "Agenda"})
+        );
+        assert_eq!(
+            body["Attendees"],
+            json!([
+                {"EmailAddress": {"Address": "ann@example.test"}, "Type": "Required"},
+                {"EmailAddress": {"Address": "bob@example.test"}, "Type": "Required"},
+            ])
+        );
+        assert_eq!(
+            events_url(),
+            "https://outlook.office.com/api/v2.0/me/events"
+        );
+        assert!(crate::mail::ensure_outlook_url(&events_url()).is_ok());
     }
 
     #[test]

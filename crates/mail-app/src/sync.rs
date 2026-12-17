@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use graph::{
-    CalendarEvent, EventDetail, MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail,
-    Rsvp,
+    CalendarEvent, EventDetail, MailAttachment, MailMessage, MailRecipient, NewEvent, NewMail,
+    OutlookMail, Rsvp,
 };
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -46,6 +46,8 @@ pub enum CalendarAnswer {
     Detail(String, Result<EventDetail, String>),
     /// The answer to an invitation was sent (or not), for this event id.
     Responded(String, Rsvp, Result<(), String>),
+    /// A new event was created (its id) or not.
+    Created(Result<String, String>),
 }
 
 /// Answers for the Calendar tab, oldest first; the window takes them all at each tick.
@@ -77,6 +79,8 @@ pub enum Request {
     EventDetail(String),
     /// Answer this invitation; the answer lands in the `Calendar` as `Responded`.
     Respond(String, Rsvp),
+    /// Create this event; the answer lands in the `Calendar` as `Created`.
+    CreateEvent(NewEvent),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -208,6 +212,7 @@ async fn serve(
         let mut wanted_events = None;
         let mut wanted_detail = None;
         let mut wanted_answers = Vec::new();
+        let mut wanted_created = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -225,6 +230,7 @@ async fn serve(
                 Request::Events(from, to) => wanted_events = Some((from, to)),
                 Request::EventDetail(id) => wanted_detail = Some(id),
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
+                Request::CreateEvent(event) => wanted_created.push(event),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -295,6 +301,15 @@ async fn serve(
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::Week(from, result));
+            }
+        }
+        for event in wanted_created {
+            let result = mail
+                .create_event(&event)
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Created(result));
             }
         }
         for (id, answer) in wanted_answers {

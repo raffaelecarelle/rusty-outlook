@@ -18,7 +18,7 @@ mod urls;
 mod writes;
 
 pub use calendar::{
-    Attendee, CalendarEvent, EventDetail, EventLocation, EventTime, ResponseStatus, Rsvp,
+    Attendee, CalendarEvent, EventDetail, EventLocation, EventTime, NewEvent, ResponseStatus, Rsvp,
 };
 pub use client::{BATCH_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};

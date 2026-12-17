@@ -16,7 +16,7 @@ const HOUR_HEIGHT: f32 = 52.;
 const GUTTER: f32 = 56.;
 /// Smallest height of an event block, so a short one stays readable.
 const MIN_BLOCK: f32 = 20.;
-const PANEL_WIDTH: f32 = 380.;
+pub(super) const PANEL_WIDTH: f32 = 380.;
 /// Attendees listed in the panel; the rest is counted.
 const ATTENDEES_SHOWN: usize = 12;
 
@@ -88,7 +88,7 @@ impl MailView {
     }
 
     /// Asks for the events of the week on show (or fills it, in demo mode).
-    fn load_week(&mut self) {
+    pub(super) fn load_week(&mut self) {
         self.events.clear();
         match &self.wanted {
             Some(wanted) => {
@@ -177,6 +177,10 @@ impl MailView {
                         }
                         Err(error) => self.respond_state = RespondState::Failed(error),
                     }
+                    changed = true;
+                }
+                CalendarAnswer::Created(result) => {
+                    self.event_created(result);
                     changed = true;
                 }
                 _ => {}
@@ -268,6 +272,28 @@ impl MailView {
             .px(px(16.))
             .gap(px(4.))
             .items_center()
+            .child(
+                h_flex()
+                    .id("cal-new")
+                    .h(px(32.))
+                    .px(px(14.))
+                    .mr(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(theme::color(BLUE_FILL))
+                    .text_color(white())
+                    .hover(|button| button.opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_event_form(window, cx)))
+                    .child(ic(IconName::Plus, 16., white()))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New event"),
+                    ),
+            )
             .child(
                 button("cal-today")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -537,10 +563,11 @@ impl MailView {
                         .child(body),
                 ),
         );
-        let panel = self
-            .selected_event
-            .and_then(|index| self.events.get(index))
-            .map(|event| self.event_panel(event, cx));
+        let panel = self.event_form_panel(cx).or_else(|| {
+            self.selected_event
+                .and_then(|index| self.events.get(index))
+                .map(|event| self.event_panel(event, cx))
+        });
         div()
             .relative()
             .flex_1()

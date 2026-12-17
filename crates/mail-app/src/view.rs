@@ -3,6 +3,7 @@
 //! mirrors Teams.
 
 mod calendar_pane;
+mod event_form;
 
 use std::sync::{Arc, Mutex};
 
@@ -138,6 +139,8 @@ pub struct MailView {
     selected_event: Option<usize>,
     event_detail: DetailState,
     respond_state: RespondState,
+    /// The new event being written, when the form is open.
+    event_form: Option<event_form::EventForm>,
     /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
     pending: Option<Pending>,
     opening: bool,
@@ -189,6 +192,7 @@ impl MailView {
             selected_event: None,
             event_detail: DetailState::Loading,
             respond_state: RespondState::Idle,
+            event_form: None,
             pending: None,
             opening: false,
             ready_draft: None,
@@ -2495,6 +2499,141 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.selected_event.is_none());
             assert!(view.events.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_event_is_checked_sent_once_and_the_week_is_read_again_when_it_exists(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::{Local, TimeZone};
+
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        while requests.try_recv().is_ok() {}
+        cx.update(|window, app| view.update(app, |view, cx| view.open_event_form(window, cx)));
+
+        // No title: the form stays open with the reason and nothing is sent.
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        assert!(requests.try_recv().is_err());
+        let error = view.read_with(cx, |view, _| {
+            view.event_form.as_ref().unwrap().error.clone()
+        });
+        assert_eq!(error.as_deref(), Some("Add a title"));
+
+        // A filled form goes out once; a second click while it is out sends nothing.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.event_form.as_ref().unwrap();
+                form.title
+                    .update(cx, |input, cx| input.set_value("Plan", window, cx));
+                form.date
+                    .update(cx, |input, cx| input.set_value("2027-01-12", window, cx));
+                form.start
+                    .update(cx, |input, cx| input.set_value("09:30", window, cx));
+                form.end
+                    .update(cx, |input, cx| input.set_value("10:00", window, cx));
+                form.attendees.update(cx, |input, cx| {
+                    input.set_value("ann@example.test", window, cx)
+                });
+            })
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::CreateEvent(event)) => {
+                assert_eq!(event.subject, "Plan");
+                assert_eq!(event.attendees, ["ann@example.test"]);
+                let local = Local.from_utc_datetime(&event.start.naive_utc());
+                assert_eq!(
+                    local.format("%Y-%m-%d %H:%M").to_string(),
+                    "2027-01-12 09:30"
+                );
+            }
+            _ => panic!("expected a CreateEvent request"),
+        }
+        assert!(requests.try_recv().is_err());
+
+        // A refusal keeps the form with the reason, and the buttons work again.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Created(Err("refused".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let form = view.event_form.as_ref().unwrap();
+            assert_eq!(form.error.as_deref(), Some("refused"));
+            assert!(!form.sending);
+        });
+
+        // Once created, the form closes and the week of the new event is read again.
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        while requests.try_recv().is_ok() {}
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Created(Ok("e1".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        let monday = chrono::NaiveDate::from_ymd_opt(2027, 1, 11).unwrap();
+        view.read_with(cx, |view, _| {
+            assert!(view.event_form.is_none());
+            assert_eq!(view.week, monday);
+        });
+        match requests.try_recv() {
+            Ok(Request::Events(from, _)) => assert_eq!(from, crate::calendar::range(monday).0),
+            _ => panic!("expected the week to be read again"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_demo_adds_a_new_event_to_its_week_without_a_server(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let before = view.read_with(cx, |view, _| view.events.len());
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_event_form(window, cx);
+                let form = view.event_form.as_ref().unwrap();
+                form.title
+                    .update(cx, |input, cx| input.set_value("Demo plan", window, cx));
+            })
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.event_form.is_none());
+            assert_eq!(view.events.len(), before + 1);
+            assert!(view.events.iter().any(|event| event.title == "Demo plan"));
         });
     }
 

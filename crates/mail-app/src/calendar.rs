@@ -1,7 +1,10 @@
 //! The week of the calendar: events in local time and where they go on the grid.
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
-use graph::{CalendarEvent, EventDetail};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+    Utc,
+};
+use graph::{CalendarEvent, EventDetail, NewEvent};
 
 /// How an event shows on the calendar of its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +172,66 @@ pub fn meeting_link(text: &str) -> Option<String> {
         rest = &tail["https://".len()..];
     }
     None
+}
+
+/// What the form of a new event starts with: `date`, and the next full hour for an hour (the
+/// next full hour of today, 09:00 on another day).
+// ponytail: dates and times are typed as text (2026-12-18, 09:30), there is no picker yet.
+pub fn form_defaults(today: NaiveDateTime, date: NaiveDate) -> (String, String, String) {
+    let hour = if date == today.date() {
+        (today.hour() + 1).min(22)
+    } else {
+        9
+    };
+    (
+        date.format("%Y-%m-%d").to_string(),
+        format!("{hour:02}:00"),
+        format!("{:02}:00", hour + 1),
+    )
+}
+
+/// The fields of the new-event form, as typed, checked and turned into a request.
+pub struct FormText<'a> {
+    pub title: &'a str,
+    pub date: &'a str,
+    pub start: &'a str,
+    pub end: &'a str,
+    pub location: &'a str,
+    pub attendees: &'a str,
+    pub body: &'a str,
+}
+
+pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
+    let title = form.title.trim();
+    if title.is_empty() {
+        return Err("Add a title".into());
+    }
+    let date = NaiveDate::parse_from_str(form.date.trim(), "%Y-%m-%d")
+        .map_err(|_| "The date must look like 2026-12-18".to_owned())?;
+    let time = |text: &str, what: &str| {
+        NaiveTime::parse_from_str(text.trim(), "%H:%M")
+            .map_err(|_| format!("The {what} time must look like 09:30"))
+    };
+    let at = |time: NaiveTime| {
+        Local
+            .from_local_datetime(&date.and_time(time))
+            .earliest()
+            .map(|local| local.with_timezone(&Utc))
+            .ok_or_else(|| "That time does not exist on that day".to_owned())
+    };
+    let start = at(time(form.start, "start")?)?;
+    let end = at(time(form.end, "end")?)?;
+    if end <= start {
+        return Err("The end must be after the start".into());
+    }
+    Ok(NewEvent {
+        subject: title.to_owned(),
+        start,
+        end,
+        location: form.location.trim().to_owned(),
+        attendees: crate::compose::optional_recipients(form.attendees)?,
+        body: form.body.trim().to_owned(),
+    })
 }
 
 /// The Monday of the week that holds `date`.
@@ -480,5 +543,119 @@ mod tests {
         );
         assert!(detail.body.starts_with("Agenda"));
         assert_eq!(detail.link.as_deref(), Some("https://us02web.zoom.us/j/1"));
+    }
+
+    fn form<'a>() -> FormText<'a> {
+        FormText {
+            title: " Planning ",
+            date: "2026-12-18",
+            start: "09:30",
+            end: "10:15",
+            location: " Room 1 ",
+            attendees: "ann@example.test; bob@example.test",
+            body: "Agenda\n",
+        }
+    }
+
+    #[test]
+    fn a_form_becomes_an_event_with_utc_times_and_trimmed_text() {
+        let event = new_event(&form()).unwrap();
+        assert_eq!(event.subject, "Planning");
+        assert_eq!(event.location, "Room 1");
+        assert_eq!(event.body, "Agenda");
+        assert_eq!(event.attendees, ["ann@example.test", "bob@example.test"]);
+        // The times are the typed local ones, so they go back to the same text.
+        let back = |time: DateTime<Utc>| {
+            time.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        };
+        assert_eq!(back(event.start), "2026-12-18 09:30");
+        assert_eq!(back(event.end), "2026-12-18 10:15");
+        // Nobody to invite is fine.
+        let alone = new_event(&FormText {
+            attendees: "  ",
+            ..form()
+        })
+        .unwrap();
+        assert!(alone.attendees.is_empty());
+    }
+
+    #[test]
+    fn a_form_with_a_problem_says_what_it_is() {
+        let problem = |form: FormText| new_event(&form).unwrap_err();
+        assert_eq!(
+            problem(FormText {
+                title: "  ",
+                ..form()
+            }),
+            "Add a title"
+        );
+        assert!(
+            problem(FormText {
+                date: "18/12/2026",
+                ..form()
+            })
+            .contains("date")
+        );
+        assert!(
+            problem(FormText {
+                start: "9.30",
+                ..form()
+            })
+            .contains("start")
+        );
+        assert!(
+            problem(FormText {
+                end: "25:00",
+                ..form()
+            })
+            .contains("end")
+        );
+        assert!(
+            problem(FormText {
+                end: "09:30",
+                ..form()
+            })
+            .contains("after the start")
+        );
+        assert!(
+            problem(FormText {
+                end: "08:00",
+                ..form()
+            })
+            .contains("after the start")
+        );
+        assert!(
+            problem(FormText {
+                attendees: "ann",
+                ..form()
+            })
+            .contains("not an email")
+        );
+    }
+
+    #[test]
+    fn the_form_starts_at_the_next_hour_today_and_at_nine_on_another_day() {
+        let now = NaiveDate::from_ymd_opt(2026, 12, 17)
+            .unwrap()
+            .and_hms_opt(14, 20, 0)
+            .unwrap();
+        let today = now.date();
+        assert_eq!(
+            form_defaults(now, today),
+            ("2026-12-17".into(), "15:00".into(), "16:00".into())
+        );
+        let tomorrow = today + Duration::days(1);
+        assert_eq!(
+            form_defaults(now, tomorrow),
+            ("2026-12-18".into(), "09:00".into(), "10:00".into())
+        );
+        // Late in the evening the end still falls on the same day.
+        let late = today.and_hms_opt(23, 30, 0).unwrap();
+        assert_eq!(
+            form_defaults(late, today),
+            ("2026-12-17".into(), "22:00".into(), "23:00".into())
+        );
     }
 }

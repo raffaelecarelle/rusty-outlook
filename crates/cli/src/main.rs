@@ -44,6 +44,10 @@ enum Command {
     /// telling the organizer (SendResponse false), reads it again and prints whether the answer
     /// is still Accepted. Changes nothing visible; never declines. Prints no names or text.
     CalendarRespondCheck,
+    /// Outlook: creates ONE event WITHOUT attendees (so no mail goes out) two days from now at
+    /// 03:00 UTC for 15 minutes, reads it back, deletes it and checks it is gone. Changes the
+    /// calendar for a moment. Prints booleans only.
+    CalendarCreateCheck,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -112,6 +116,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailForwardCheck
             | Command::CalendarEvents
             | Command::CalendarRespondCheck
+            | Command::CalendarCreateCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -133,6 +138,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailForwardCheck
         | Command::CalendarEvents
         | Command::CalendarRespondCheck
+        | Command::CalendarCreateCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -501,6 +507,68 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             println!("with a body: {with_body}");
             println!("with a meeting link in the body: {with_link}");
             println!("with the owner's answer: {with_answer}");
+        }
+        Command::CalendarCreateCheck => {
+            use chrono::{Datelike, Duration, TimeZone};
+
+            let mail = graph::OutlookMail::new(session);
+            let day = chrono::Utc::now() + Duration::days(2);
+            let start = chrono::Utc
+                .with_ymd_and_hms(day.year(), day.month(), day.day(), 3, 0, 0)
+                .single()
+                .ok_or("no such time")?;
+            let new = graph::NewEvent {
+                subject: "rusty-outlook selftest event".into(),
+                start,
+                end: start + Duration::minutes(15),
+                location: "Selftest room".into(),
+                attendees: Vec::new(),
+                body: "Created by the selftest. Safe to delete.".into(),
+            };
+            let id = mail.create_event(&new).await?;
+            println!("created: ok");
+            // Whatever the checks say, the event is deleted afterwards.
+            let checks = async {
+                let back = mail.event(&id).await?;
+                println!(
+                    "subject kept: {}",
+                    back.subject.as_deref() == Some(new.subject.as_str())
+                );
+                println!(
+                    "start kept (UTC): {}",
+                    back.start.utc() == Some(new.start) && back.end.utc() == Some(new.end)
+                );
+                println!(
+                    "location kept: {}",
+                    back.location
+                        .as_ref()
+                        .is_some_and(|l| l.display_name == "Selftest room")
+                );
+                println!(
+                    "body kept: {}",
+                    back.body
+                        .as_ref()
+                        .is_some_and(|b| b.content.contains("Safe to delete"))
+                );
+                println!("is organizer: {}", back.is_organizer == Some(true));
+                println!("attendees: {}", back.attendees.len());
+                let week = mail
+                    .events(new.start - Duration::hours(1), new.end + Duration::hours(1))
+                    .await?;
+                println!("in the calendar view: {}", week.iter().any(|e| e.id == id));
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+            .await;
+            mail.delete_event(&id).await?;
+            println!("deleted: ok");
+            let week = mail
+                .events(new.start - Duration::hours(1), new.end + Duration::hours(1))
+                .await?;
+            println!(
+                "gone from the calendar view: {}",
+                !week.iter().any(|e| e.id == id)
+            );
+            checks?;
         }
         Command::CalendarRespondCheck => {
             let mail = graph::OutlookMail::new(session);
