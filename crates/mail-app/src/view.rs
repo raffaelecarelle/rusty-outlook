@@ -3677,9 +3677,10 @@ mod tests {
         view.update(cx, |view, cx| view.open_calendar(cx));
         let monday = view.read_with(cx, |view, _| view.week);
         let (from, _) = crate::calendar::range(monday);
+        // A whole-day event comes from the server as midnight UTC of its dates, in any zone.
         let time = |days: i64| EventTime {
-            date_time: (from + Duration::days(days))
-                .format("%Y-%m-%dT%H:%M:%S.0000000")
+            date_time: (monday + Duration::days(days))
+                .format("%Y-%m-%dT00:00:00.0000000")
                 .to_string(),
             time_zone: "UTC".into(),
         };
