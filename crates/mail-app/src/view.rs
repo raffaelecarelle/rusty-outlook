@@ -40,6 +40,17 @@ fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+/// The sign-in the window waits for: what to tell the user meanwhile, and the mailbox once it
+/// answers (its cache and the request channel of its sync thread).
+#[derive(Default)]
+pub struct SignIn {
+    pub message: String,
+    pub done: Option<Result<(Arc<Store>, UnboundedSender<Request>), String>>,
+    pub failed: bool,
+}
+
+pub type Pending = Arc<Mutex<SignIn>>;
+
 /// What a composer starts with.
 struct Start {
     title: &'static str,
@@ -107,6 +118,8 @@ pub struct MailView {
     outbox: Outbox,
     /// The answer to Edit on a draft, and the draft it brought, waiting for a window.
     opened: Opened,
+    /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
+    pending: Option<Pending>,
     opening: bool,
     ready_draft: Option<OpenedDraft>,
     compose: Option<Compose>,
@@ -148,6 +161,7 @@ impl MailView {
             _search: subscription,
             outbox,
             opened: Arc::new(Mutex::new(None)),
+            pending: None,
             opening: false,
             ready_draft: None,
             compose: None,
@@ -155,6 +169,12 @@ impl MailView {
         };
         view.load();
         view
+    }
+
+    /// The window shows `pending` until the sign-in is done, then takes its mailbox.
+    pub fn with_pending(mut self, pending: Pending) -> Self {
+        self.pending = Some(pending);
+        self
     }
 
     /// Where the sync thread leaves a draft asked for with Edit.
@@ -237,6 +257,24 @@ impl MailView {
 
     /// Called twice a second: a new body redraws at once, the cache is read again when `full`.
     pub fn tick(&mut self, full: bool, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending.clone() {
+            let done = pending.lock().ok().and_then(|mut state| {
+                let done = state.done.take();
+                if let Some(Err(error)) = &done {
+                    state.message = format!("Could not sign in: {error}");
+                    state.failed = true;
+                }
+                done
+            });
+            if let Some(Ok((store, wanted))) = done {
+                self.store = store;
+                self.wanted = Some(wanted);
+                self.pending = None;
+                self.load();
+            }
+            cx.notify();
+            return;
+        }
         let bodies = self.bodies.lock().map(|bodies| bodies.len()).unwrap_or(0)
             + self
                 .attachments
@@ -1550,6 +1588,47 @@ impl MailView {
     }
 }
 
+impl MailView {
+    /// The window while the browser starts and the user signs in.
+    fn signin_screen(&self, pending: &Pending) -> impl IntoElement {
+        let (message, failed) = pending
+            .lock()
+            .map(|state| (state.message.clone(), state.failed))
+            .unwrap_or_default();
+        v_flex()
+            .size_full()
+            .bg(theme::background())
+            .text_color(theme::text())
+            .text_size(px(14.))
+            .child(self.title_bar())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .child(ic(IconName::Mail, 56., blue()))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Sign in to Outlook"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(480.))
+                            .text_center()
+                            .text_color(if failed {
+                                theme::color(0xd13438)
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(message),
+                    ),
+            )
+    }
+}
+
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A draft asked for with Edit arrived; the composer needs the window to build its inputs.
@@ -1571,6 +1650,9 @@ impl Render for MailView {
                     cx,
                 );
             }
+        }
+        if let Some(pending) = &self.pending {
+            return self.signin_screen(pending).into_any_element();
         }
         let panes = h_flex()
             .flex_1()
@@ -1605,6 +1687,7 @@ impl Render for MailView {
                         .child(panes),
                 ),
             )
+            .into_any_element()
     }
 }
 
@@ -1968,6 +2051,56 @@ mod tests {
         *outbox.lock().unwrap() = Some(Ok(None));
         view.update(cx, |view, cx| view.tick(false, cx));
         assert!(view.read_with(cx, |view, _| view.compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_window_waits_for_the_sign_in_and_then_shows_the_mailbox(cx: &mut TestAppContext) {
+        use super::SignIn;
+
+        cx.update(gpui_kit::init);
+        let pending = Arc::new(Mutex::new(SignIn {
+            message: "Starting the browser…".into(),
+            ..SignIn::default()
+        }));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_pending(pending.clone())
+        });
+        // Nothing yet: still waiting, nothing listed.
+        view.update(cx, |view, cx| view.tick(true, cx));
+        assert!(view.read_with(cx, |view, _| view.pending.is_some()
+            && view.folders.is_empty()));
+
+        // A failure stays on screen with its reason.
+        pending.lock().unwrap().done = Some(Err("no browser".into()));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.pending.is_some()));
+        {
+            let state = pending.lock().unwrap();
+            assert!(state.failed && state.message.contains("no browser"));
+        }
+
+        // The mailbox arrives: the window takes its cache and request channel.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        crate::demo::fill(&store, &Arc::new(Mutex::new(HashMap::new())));
+        let (wanted, _requests) = tokio::sync::mpsc::unbounded_channel();
+        pending.lock().unwrap().done = Some(Ok((store, wanted)));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.pending.is_none());
+            assert!(view.wanted.is_some());
+            assert!(!view.folders.is_empty());
+        });
     }
 
     #[gpui_kit::test]

@@ -82,15 +82,6 @@ fn default_cache_path(address: &str) -> Option<PathBuf> {
     Some(dirs.data_dir().join(cache_file_name(address)?))
 }
 
-/// A mailbox ready to read, with the runtime that its session needs and, when the app started
-/// the browser itself, that browser.
-type Connected = (
-    tokio::runtime::Runtime,
-    OutlookMail,
-    String,
-    Option<browser::Browser>,
-);
-
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -101,7 +92,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 /// Reads the mailbox of the Outlook tab of the browser on `endpoint`, which the user started and
 /// signed in. The runtime must outlive the session, so it is returned with it.
-fn connect(endpoint: &str) -> Result<Connected, String> {
+fn connect(endpoint: &str) -> Result<(tokio::runtime::Runtime, OutlookMail, String), String> {
     let runtime = runtime()?;
     let (mail, address) = runtime.block_on(async {
         let session = Session::connect_with(endpoint, SessionConfig::for_outlook())
@@ -111,16 +102,68 @@ fn connect(endpoint: &str) -> Result<Connected, String> {
         let address = mail.my_address().await.map_err(|error| error.to_string())?;
         Ok::<_, String>((mail, address))
     })?;
-    Ok((runtime, mail, address, None))
+    Ok((runtime, mail, address))
 }
 
-/// Starts a browser of the app's own and signs in through it (see `login`).
-fn connect_managed() -> Result<Connected, String> {
-    let runtime = runtime()?;
-    let browser = login::browser()?;
-    let (mail, address) =
-        runtime.block_on(login::sign_in(&browser, |message| eprintln!("{message}")))?;
-    Ok((runtime, mail, address, Some(browser)))
+/// Opens the cache of `address` and starts the sync thread of the mailbox.
+fn start_sync(
+    (runtime, mail, address): (tokio::runtime::Runtime, OutlookMail, String),
+    shared: &Shared,
+) -> (
+    Arc<Store>,
+    tokio::sync::mpsc::UnboundedSender<sync::Request>,
+) {
+    let store = Arc::new(open_store(&address));
+    let wanted = sync::spawn(
+        runtime,
+        mail,
+        store.clone(),
+        shared.status.clone(),
+        shared.bodies.clone(),
+        shared.attachments.clone(),
+        shared.outbox.clone(),
+        shared.found.clone(),
+        shared.opened.clone(),
+    );
+    (store, wanted)
+}
+
+/// What the window and the sync thread share.
+#[derive(Clone)]
+struct Shared {
+    status: sync::Status,
+    bodies: sync::Bodies,
+    attachments: sync::Attachments,
+    outbox: sync::Outbox,
+    found: sync::Found,
+    opened: sync::Opened,
+}
+
+/// Starts a browser of the app's own and signs in through it (see `login`) on a thread of its
+/// own, so the window can open at once and say what is going on. The browser goes into `slot`
+/// before anything else, so closing the window during the sign-in still closes it.
+fn connect_managed(
+    pending: view::Pending,
+    slot: Arc<Mutex<Option<browser::Browser>>>,
+    shared: Shared,
+) {
+    std::thread::spawn(move || {
+        let say = |message: &str| {
+            if let Ok(mut state) = pending.lock() {
+                state.message = message.to_owned();
+            }
+        };
+        let outcome = (|| {
+            let runtime = runtime()?;
+            let browser = login::browser()?;
+            *slot.lock().map_err(|error| error.to_string())? = Some(browser.clone());
+            let (mail, address) = runtime.block_on(login::sign_in(&browser, say))?;
+            Ok::<_, String>(start_sync((runtime, mail, address), &shared))
+        })();
+        if let Ok(mut state) = pending.lock() {
+            state.done = Some(outcome);
+        }
+    });
 }
 
 /// The cache of the mailbox: its file, or memory for `--no-cache`, for `--demo` data and when
@@ -153,37 +196,27 @@ fn main() {
     let attachments = Arc::new(Mutex::new(HashMap::new()));
     let found = Arc::new(Mutex::new(None));
     let opened = Arc::new(Mutex::new(None));
-    // The browser the app started, closed again when the window is.
-    let mut managed = None;
-    let connected = if flag("--demo") {
-        None
-    } else if let Some(endpoint) = option("--endpoint") {
-        Some(connect(&endpoint))
-    } else {
-        Some(connect_managed())
+    let shared = Shared {
+        status: status.clone(),
+        bodies: bodies.clone(),
+        attachments: attachments.clone(),
+        outbox: outbox.clone(),
+        found: found.clone(),
+        opened: opened.clone(),
     };
-    let (store, wanted) = match connected {
-        None => {
-            let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
-            demo::fill(&store, &bodies);
-            demo::attachments(&attachments);
-            (store, None)
-        }
-        Some(connected) => match connected {
-            Ok((runtime, mail, address, browser)) => {
-                managed = browser;
-                let store = Arc::new(open_store(&address));
-                let wanted = sync::spawn(
-                    runtime,
-                    mail,
-                    store.clone(),
-                    status.clone(),
-                    bodies.clone(),
-                    attachments.clone(),
-                    outbox.clone(),
-                    found.clone(),
-                    opened.clone(),
-                );
+    // The browser the app started, closed again when the window is.
+    let managed = Arc::new(Mutex::new(None));
+    // Set while the app signs in through its own browser: the window waits for it.
+    let mut pending = None;
+    let (store, wanted) = if flag("--demo") {
+        let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
+        demo::fill(&store, &bodies);
+        demo::attachments(&attachments);
+        (store, None)
+    } else if let Some(endpoint) = option("--endpoint") {
+        match connect(&endpoint) {
+            Ok(connected) => {
+                let (store, wanted) = start_sync(connected, &shared);
                 (store, Some(wanted))
             }
             Err(error) => {
@@ -193,7 +226,15 @@ fn main() {
                     None,
                 )
             }
-        },
+        }
+    } else {
+        let state = Arc::new(Mutex::new(view::SignIn::default()));
+        connect_managed(state.clone(), managed.clone(), shared);
+        pending = Some(state);
+        (
+            Arc::new(Store::open_in_memory().expect("in-memory cache")),
+            None,
+        )
     };
     Application::with_platform(gpui_kit::platform::current_platform(false))
         .with_assets(app_base::assets::AppAssets)
@@ -210,7 +251,7 @@ fn main() {
             let options = window_options(cx);
             let (_, view) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
-                    MailView::new(
+                    let view = MailView::new(
                         store,
                         wanted,
                         status,
@@ -221,7 +262,11 @@ fn main() {
                         window,
                         cx,
                     )
-                    .with_opened(opened)
+                    .with_opened(opened);
+                    match pending {
+                        Some(pending) => view.with_pending(pending),
+                        None => view,
+                    }
                 })
             })
             .expect("failed to open the window");
@@ -244,7 +289,8 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
         });
-    if let Some(browser) = managed {
+    let browser = managed.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(browser) = browser {
         // The sync thread's runtime is gone with its thread; a small one closes the browser.
         if let Ok(runtime) = runtime() {
             let _ = runtime.block_on(browser.stop());

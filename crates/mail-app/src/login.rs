@@ -55,10 +55,12 @@ pub async fn sign_in(
     browser: &Browser,
     say: impl Fn(&str),
 ) -> Result<(OutlookMail, String), String> {
+    say("Starting the browser…");
     browser
         .headless()
         .await
         .map_err(|error| format!("cannot start the browser: {error}"))?;
+    say("Looking for your Outlook sign-in…");
     // A page that was just opened needs a moment before its tokens exist.
     for _ in 0..4 {
         if let Some(found) = look().await {
@@ -66,7 +68,9 @@ pub async fn sign_in(
         }
         tokio::time::sleep(POLL).await;
     }
-    say("Sign in to Outlook in the browser window that opened.");
+    say(
+        "Sign in to Outlook in the browser window that opened. This window goes on by itself afterwards.",
+    );
     browser
         .login_window()
         .await
@@ -76,6 +80,7 @@ pub async fn sign_in(
         tokio::time::sleep(POLL).await;
         if look().await.is_some() {
             // The sign-in window goes away; the profile keeps the session.
+            say("Signed in. Reading the mailbox…");
             browser
                 .headless()
                 .await
