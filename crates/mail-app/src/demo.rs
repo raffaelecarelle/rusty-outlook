@@ -52,6 +52,7 @@ pub fn fill(store: &Store, bodies: &Bodies) {
                 is_read: index % 3 != 0,
                 has_attachments: index % 5 == 0,
                 is_flagged: index % 7 == 2,
+                is_draft: false,
                 importance: None,
                 conversation_id: None,
             }

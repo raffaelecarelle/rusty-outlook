@@ -154,6 +154,7 @@ pub fn found_record(message: MailMessage) -> Option<MailMessageRecord> {
 
 fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
     let flagged = message.is_flagged();
+    let draft = message.is_draft();
     let to: Vec<String> = message
         .to_recipients
         .iter()
@@ -183,6 +184,7 @@ fn record(folder_id: &str, message: MailMessage) -> MailMessageRecord {
         is_read: message.is_read.unwrap_or(false),
         has_attachments: message.has_attachments.unwrap_or(false),
         is_flagged: flagged,
+        is_draft: draft,
         importance: message.importance,
         conversation_id: message.conversation_id,
     }

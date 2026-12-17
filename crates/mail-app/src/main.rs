@@ -125,6 +125,7 @@ fn main() {
     let outbox = Arc::new(Mutex::new(None));
     let attachments = Arc::new(Mutex::new(HashMap::new()));
     let found = Arc::new(Mutex::new(None));
+    let opened = Arc::new(Mutex::new(None));
     let (store, wanted) = match option("--endpoint") {
         None => {
             let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
@@ -144,6 +145,7 @@ fn main() {
                     attachments.clone(),
                     outbox.clone(),
                     found.clone(),
+                    opened.clone(),
                 );
                 (store, Some(wanted))
             }
@@ -182,6 +184,7 @@ fn main() {
                         window,
                         cx,
                     )
+                    .with_opened(opened)
                 })
             })
             .expect("failed to open the window");

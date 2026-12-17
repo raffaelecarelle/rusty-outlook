@@ -167,9 +167,37 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         script: include_str!("migrations/0040_mail_flag.sql"),
-        after: None,
+        after: Some(add_is_flagged),
+    },
+    Migration {
+        script: include_str!("migrations/0041_mail_draft.sql"),
+        after: Some(add_is_draft),
     },
 ];
+
+/// Adds a flag column to `mail_messages` unless it exists: a schema rewound to an older version
+/// still has the table of a newer one, and SQLite has no `ADD COLUMN IF NOT EXISTS`.
+fn add_mail_column(transaction: &Transaction<'_>, column: &str) -> Result<()> {
+    let present: i64 = transaction.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('mail_messages') WHERE name = ?1",
+        [column],
+        |row| row.get(0),
+    )?;
+    if present == 0 {
+        transaction.execute_batch(&format!(
+            "ALTER TABLE mail_messages ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+        ))?;
+    }
+    Ok(())
+}
+
+fn add_is_flagged(transaction: &Transaction<'_>) -> Result<()> {
+    add_mail_column(transaction, "is_flagged")
+}
+
+fn add_is_draft(transaction: &Transaction<'_>) -> Result<()> {
+    add_mail_column(transaction, "is_draft")
+}
 
 pub fn latest_version() -> i64 {
     MIGRATIONS.len() as i64

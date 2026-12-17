@@ -31,6 +31,9 @@ enum Command {
     MailFolders,
     /// Outlook: send one mail to the mailbox itself, then toggle its read flag. Changes the mailbox.
     MailSelftest,
+    /// Outlook: save a draft to the mailbox itself, change it, send it by its id, and check what is
+    /// left in Drafts. Changes the mailbox: one mail to itself.
+    MailDraftCheck,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -95,6 +98,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailInbox
             | Command::RestGet { .. }
             | Command::MailSelftest
+            | Command::MailDraftCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -112,6 +116,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailInbox
         | Command::RestGet { .. }
         | Command::MailSelftest
+        | Command::MailDraftCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -416,6 +421,76 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 );
             }
         }
+        Command::MailDraftCheck => {
+            let mail = graph::OutlookMail::new(session);
+            let subject = format!(
+                "rusty-outlook selftest draft {}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+            );
+            let me = mail.my_address().await?;
+            let mut draft = graph::NewMail {
+                subject: subject.clone(),
+                body: "First text of the draft.".into(),
+                html: false,
+                to: vec![me.clone()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                thread: None,
+                draft_id: None,
+                attachments: Vec::new(),
+                save_to_sent: true,
+            };
+            let id = mail.save_draft(&draft).await?;
+            let first = mail.message(&id).await?;
+            println!(
+                "saved: is draft {}, to {} address(es), body has the text {}",
+                first.is_draft(),
+                first.to_recipients.len(),
+                first
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.content.contains("First text"))
+            );
+            draft.draft_id = Some(id.clone());
+            draft.body = "Second text of the draft.".into();
+            draft.cc = vec![me.clone()];
+            let same = mail.save_draft(&draft).await?;
+            let second = mail.message(&id).await?;
+            println!(
+                "updated in place: same id {}, body changed {}, cc {} address(es)",
+                same == id,
+                second
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.content.contains("Second text")),
+                second.cc_recipients.len()
+            );
+            mail.send(&draft).await?;
+            println!("send of the draft: accepted");
+            let mut arrived = false;
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let page = mail.messages("inbox", 10).await?;
+                arrived = page
+                    .items
+                    .iter()
+                    .any(|m| m.subject.as_deref() == Some(subject.as_str()));
+                if arrived {
+                    break;
+                }
+            }
+            println!("arrived in the inbox: {arrived}");
+            let left = mail
+                .messages("drafts", 50)
+                .await?
+                .items
+                .iter()
+                .filter(|m| m.subject.as_deref() == Some(subject.as_str()))
+                .count();
+            println!("drafts of this test left in Drafts: {left}");
+        }
         Command::MailSelftest => {
             let mail = graph::OutlookMail::new(session);
             let subject = format!(
@@ -434,6 +509,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 cc: vec![me.clone()],
                 bcc: vec![me.clone()],
                 thread: None,
+                draft_id: None,
                 attachments: vec![graph::NewAttachment {
                     name: "selftest.txt".into(),
                     content_type: "text/plain".into(),

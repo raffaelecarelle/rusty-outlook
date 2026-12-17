@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use graph::{MailAttachment, NewMail, OutlookMail};
+use graph::{MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -15,9 +15,23 @@ use crate::{attachment, body};
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
 /// Plain-text bodies by message id, or why one could not be loaded.
-/// Result of the last send: `None` while it runs or before any.
-pub type Outbox = Arc<Mutex<Option<Result<(), String>>>>;
+/// Result of the last send or draft save: `None` while it runs or before any. A save answers
+/// with the draft's id.
+pub type Outbox = Arc<Mutex<Option<Result<Option<String>, String>>>>;
 pub type Bodies = Arc<Mutex<HashMap<String, Result<String, String>>>>;
+/// A draft as the composer needs it to continue editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedDraft {
+    pub id: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+}
+
+/// The draft asked for by the last Edit, or why it could not be read.
+pub type Opened = Arc<Mutex<Option<Result<OpenedDraft, String>>>>;
 /// The last server search: its query, and the ids found or why it failed.
 pub type Found = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
 /// The file attachments of the messages opened so far, by message id.
@@ -49,6 +63,10 @@ pub enum Request {
     Read(String, bool),
     /// Write the flag to the server. The cache is already updated; a failure undoes it.
     Flag(String, bool),
+    /// Read this draft in full; the answer lands in `Opened`.
+    OpenDraft(String),
+    /// Save a draft (a new one, or `draft_id` updated); the answer lands in the `Outbox`.
+    SaveDraft(NewMail),
     /// Send a new message; the answer lands in the `Outbox`.
     Send(NewMail),
     /// Move the message; the cache drops it once the server has.
@@ -78,6 +96,7 @@ pub fn spawn(
     attachments: Attachments,
     outbox: Outbox,
     found: Found,
+    opened: Opened,
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
@@ -94,6 +113,7 @@ pub fn spawn(
                     &attachments,
                     &outbox,
                     &found,
+                    &opened,
                     requests,
                     folder_tx
                 ),
@@ -152,20 +172,30 @@ async fn serve(
     attachments: &Attachments,
     outbox: &Outbox,
     found: &Found,
+    opened: &Opened,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
 ) {
     while let Some(first) = requests.recv().await {
         // Several clicks in a row: only the last folder and the last body matter.
-        let (mut wanted_folder, mut wanted_body, mut wanted_search) = (None, None, None);
-        let (mut reads, mut flags, mut moves, mut sends, mut saves) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut wanted_folder, mut wanted_body, mut wanted_search, mut wanted_draft) =
+            (None, None, None, None);
+        let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         let queued = std::iter::from_fn(|| requests.try_recv().ok());
         for request in std::iter::once(first).chain(queued) {
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Search(query) => wanted_search = Some(query),
+                Request::OpenDraft(id) => wanted_draft = Some(id),
+                Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
                 Request::Flag(id, flagged) => flags.push((id, flagged)),
                 Request::Move(id, target) => moves.push((id, target)),
@@ -186,9 +216,34 @@ async fn serve(
             }
         }
         for draft in sends {
-            let result = mail.send(&draft).await.map_err(|error| error.to_string());
+            let result = mail.send(&draft).await;
+            // A sent draft is gone from Drafts.
+            if let (Ok(()), Some(id)) = (&result, &draft.draft_id) {
+                let _ = store.remove_mail(id);
+            }
+            let result = result.map(|()| None).map_err(|error| error.to_string());
             if let Ok(mut outbox) = outbox.lock() {
                 *outbox = Some(result);
+            }
+        }
+        for draft in drafts {
+            let result = mail
+                .save_draft(&draft)
+                .await
+                .map(Some)
+                .map_err(|error| error.to_string());
+            if let Ok(mut outbox) = outbox.lock() {
+                *outbox = Some(result);
+            }
+        }
+        if let Some(id) = wanted_draft {
+            let result = mail
+                .message(&id)
+                .await
+                .map(|message| opened_draft(&message))
+                .map_err(|error| error.to_string());
+            if let Ok(mut opened) = opened.lock() {
+                *opened = Some(result);
             }
         }
         for (id, file) in saves {
@@ -299,4 +354,52 @@ async fn search(mail: &OutlookMail, store: &Store, query: &str) -> Result<Vec<St
         .apply_mail_changes(&records, &[])
         .map_err(|error| error.to_string())?;
     Ok(records.into_iter().map(|record| record.id).collect())
+}
+
+/// What the composer needs of a draft: addresses, subject and the body as plain text.
+// ponytail: an HTML draft becomes plain text here, and saving it again keeps only the text.
+fn opened_draft(message: &MailMessage) -> OpenedDraft {
+    let addresses = |list: &[MailRecipient]| -> Vec<String> {
+        list.iter()
+            .filter_map(|recipient| recipient.email_address.address.clone())
+            .collect()
+    };
+    OpenedDraft {
+        id: message.id.clone(),
+        to: addresses(&message.to_recipients),
+        cc: addresses(&message.cc_recipients),
+        bcc: addresses(&message.bcc_recipients),
+        subject: message.subject.clone().unwrap_or_default(),
+        body: message
+            .body
+            .as_ref()
+            .map(|body| body::to_text(&body.content_type, &body.content))
+            .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_draft_is_opened_with_every_recipient_and_a_plain_body() {
+        let message: MailMessage = serde_json::from_value(json!({
+            "Id": "d1", "Subject": "Plan", "IsDraft": true,
+            "ToRecipients": [{"EmailAddress": {"Address": "a@example.test"}}],
+            "CcRecipients": [{"EmailAddress": {"Address": "b@example.test"}},
+                             {"EmailAddress": {"Name": "No address"}}],
+            "BccRecipients": [{"EmailAddress": {"Address": "c@example.test"}}],
+            "Body": {"ContentType": "HTML", "Content": "<p>Hello</p><p>there</p>"}
+        }))
+        .unwrap();
+        let draft = opened_draft(&message);
+        assert_eq!(draft.id, "d1");
+        assert_eq!(draft.to, ["a@example.test"]);
+        assert_eq!(draft.cc, ["b@example.test"]);
+        assert_eq!(draft.bcc, ["c@example.test"]);
+        assert_eq!(draft.body, "Hello\n\nthere");
+    }
 }

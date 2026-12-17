@@ -25,7 +25,7 @@ const READ_SCOPE: &str = "Mail.ReadWrite";
 const SEND_SCOPE: &str = "Mail.Send";
 /// Delta needs `track-changes`; the page size is `maxpagesize` (`$top` is ignored by delta).
 const PREFER_DELTA: &str = "odata.track-changes, odata.maxpagesize=100";
-const LIST_FIELDS: &str = "Id,Subject,BodyPreview,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,Importance,ConversationId,ParentFolderId,Flag";
+const LIST_FIELDS: &str = "Id,Subject,BodyPreview,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,Importance,ConversationId,ParentFolderId,Flag,IsDraft";
 pub const MAIL_PAGE_SIZE: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -104,6 +104,12 @@ pub struct MailMessage {
     #[serde(default)]
     pub flag: Option<MailFlag>,
     #[serde(default)]
+    pub is_draft: Option<bool>,
+    #[serde(default)]
+    pub cc_recipients: Vec<MailRecipient>,
+    #[serde(default)]
+    pub bcc_recipients: Vec<MailRecipient>,
+    #[serde(default)]
     pub body: Option<MailBody>,
     /// Delta deletion marker, Graph style. Unverified for the REST API, see the module note.
     #[serde(default, rename = "@removed")]
@@ -114,6 +120,10 @@ pub struct MailMessage {
 }
 
 impl MailMessage {
+    pub fn is_draft(&self) -> bool {
+        self.is_draft == Some(true)
+    }
+
     pub fn is_flagged(&self) -> bool {
         self.flag
             .as_ref()
@@ -225,6 +235,8 @@ pub struct NewMail {
     pub bcc: Vec<String>,
     pub attachments: Vec<NewAttachment>,
     pub thread: Option<Thread>,
+    /// A draft of the mailbox to update and send, instead of making a new message.
+    pub draft_id: Option<String>,
     pub save_to_sent: bool,
 }
 
@@ -282,6 +294,10 @@ pub(crate) fn attachment_url(message: &str, attachment: &str) -> String {
         message_url(message),
         encode(attachment)
     )
+}
+
+pub(crate) fn drafts_url() -> String {
+    format!("{API}/me/messages")
 }
 
 pub(crate) fn create_draft_url(message: &str, kind: ThreadKind) -> String {
@@ -548,36 +564,7 @@ impl OutlookMail {
             .as_str()
             .ok_or_else(|| Error::Decode("no Id for the draft".into()))?
             .to_owned();
-        let finish = async {
-            self.session
-                .request(
-                    Method::Patch,
-                    &message_url(&id),
-                    &read,
-                    Some(draft_patch_body(mail)),
-                )
-                .await?;
-            for file in &mail.attachments {
-                self.session
-                    .request(
-                        Method::Post,
-                        &format!("{}/attachments", message_url(&id)),
-                        &read,
-                        Some(attachment_json(file)),
-                    )
-                    .await?;
-            }
-            self.session
-                .request(
-                    Method::Post,
-                    &send_draft_url(&id),
-                    &Scope::new(RESOURCE, SEND_SCOPE),
-                    Some(json!({})),
-                )
-                .await?;
-            Ok::<_, Error>(())
-        };
-        let outcome = finish.await;
+        let outcome = self.send_draft(mail, &id).await;
         if outcome.is_err() {
             let _ = self
                 .session
@@ -585,6 +572,68 @@ impl OutlookMail {
                 .await;
         }
         outcome
+    }
+
+    /// The draft takes the text, recipients and new files of `mail`, then goes out. A failure
+    /// leaves the draft as it is.
+    async fn send_draft(&self, mail: &NewMail, id: &str) -> Result<()> {
+        let read = Scope::new(RESOURCE, READ_SCOPE);
+        self.session
+            .request(
+                Method::Patch,
+                &message_url(id),
+                &read,
+                Some(draft_patch_body(mail)),
+            )
+            .await?;
+        for file in &mail.attachments {
+            self.session
+                .request(
+                    Method::Post,
+                    &format!("{}/attachments", message_url(id)),
+                    &read,
+                    Some(attachment_json(file)),
+                )
+                .await?;
+        }
+        self.session
+            .request(
+                Method::Post,
+                &send_draft_url(id),
+                &Scope::new(RESOURCE, SEND_SCOPE),
+                Some(json!({})),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Saves `mail` as a draft: a new one, or the one named by `draft_id`, whose text and
+    /// recipients are replaced. Returns the draft's id.
+    // ponytail: the files of `mail` go with a new draft only; an existing draft keeps the ones it
+    // has and takes no more until it is sent.
+    pub async fn save_draft(&self, mail: &NewMail) -> Result<String> {
+        let read = Scope::new(RESOURCE, READ_SCOPE);
+        if let Some(id) = &mail.draft_id {
+            self.session
+                .request(
+                    Method::Patch,
+                    &message_url(id),
+                    &read,
+                    Some(draft_patch_body(mail)),
+                )
+                .await?;
+            return Ok(id.clone());
+        }
+        let mut message = message_json(mail);
+        message["Attachments"] = mail.attachments.iter().map(attachment_json).collect();
+        let answer = self
+            .session
+            .request(Method::Post, &drafts_url(), &read, Some(message))
+            .await?;
+        answer.body["Id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Decode("no Id for the new draft".into()))
     }
 
     /// Flags a message for follow-up, or clears the flag.
@@ -603,6 +652,9 @@ impl OutlookMail {
 
     /// Verified: the mail arrives (`SaveToSentItems` false keeps it out of Sent Items).
     pub async fn send(&self, mail: &NewMail) -> Result<()> {
+        if let Some(id) = &mail.draft_id {
+            return self.send_draft(mail, id).await;
+        }
         if let Some(thread) = &mail.thread {
             return self.send_in_thread(mail, thread).await;
         }
@@ -661,6 +713,7 @@ mod tests {
         assert_eq!(first.is_read, Some(false));
         assert_eq!(first.body.as_ref().unwrap().content_type, "HTML");
         assert!(first.is_flagged() && !page.items[1].is_flagged());
+        assert!(!first.is_draft());
         assert!(!first.is_removed());
         assert!(page.items[1].is_removed());
         // The real shape of a deleted item: the id is an OData key.
@@ -717,6 +770,7 @@ mod tests {
                 bytes: b"hi".to_vec(),
             }],
             thread: None,
+            draft_id: None,
             save_to_sent: true,
         });
         assert_eq!(body["Message"]["Body"]["ContentType"], "HTML");

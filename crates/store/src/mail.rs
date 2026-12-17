@@ -30,6 +30,8 @@ pub struct MailMessageRecord {
     pub has_attachments: bool,
     /// Flagged for follow-up (a completed flag counts as not flagged).
     pub is_flagged: bool,
+    /// A draft: it can be edited and sent from here.
+    pub is_draft: bool,
     pub importance: Option<String>,
     pub conversation_id: Option<String>,
 }
@@ -141,12 +143,12 @@ impl Store {
             let mut upsert = transaction.prepare_cached(
                 "INSERT INTO mail_messages (id, folder_id, subject, preview, from_name, from_address,
                                             to_addresses, received_at, is_read, has_attachments,
-                                            importance, conversation_id, is_flagged)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                            importance, conversation_id, is_flagged, is_draft)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET folder_id = ?2, subject = ?3, preview = ?4,
                      from_name = ?5, from_address = ?6, to_addresses = ?7, received_at = ?8,
                      is_read = ?9, has_attachments = ?10, importance = ?11, conversation_id = ?12,
-                     is_flagged = ?13",
+                     is_flagged = ?13, is_draft = ?14",
             )?;
             for message in upserts {
                 upsert.execute(params![
@@ -162,7 +164,8 @@ impl Store {
                     message.has_attachments,
                     message.importance,
                     message.conversation_id,
-                    message.is_flagged
+                    message.is_flagged,
+                    message.is_draft
                 ])?;
             }
             let mut delete =
@@ -248,7 +251,7 @@ impl Store {
         let mut sql = String::from(
             "SELECT id, folder_id, subject, preview, from_name, from_address, to_addresses,
                     received_at, is_read, has_attachments, importance, conversation_id,
-                    is_flagged
+                    is_flagged, is_draft
              FROM mail_messages WHERE folder_id = ?1",
         );
         let mut values = vec![
@@ -286,6 +289,7 @@ impl Store {
                     importance: row.get(10)?,
                     conversation_id: row.get(11)?,
                     is_flagged: row.get(12)?,
+                    is_draft: row.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -300,7 +304,7 @@ impl Store {
         let sql = format!(
             "SELECT id, folder_id, subject, preview, from_name, from_address, to_addresses,
                     received_at, is_read, has_attachments, importance, conversation_id,
-                    is_flagged
+                    is_flagged, is_draft
              FROM mail_messages WHERE id IN ({marks}) ORDER BY received_at DESC, id"
         );
         let connection = self.read()?;
@@ -321,6 +325,7 @@ impl Store {
                     importance: row.get(10)?,
                     conversation_id: row.get(11)?,
                     is_flagged: row.get(12)?,
+                    is_draft: row.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -484,10 +489,12 @@ mod tests {
             id: "m1".into(),
             folder_id: "inbox".into(),
             is_flagged: true,
+            is_draft: true,
             ..Default::default()
         };
         store.apply_mail_changes(&[message.clone()], &[]).unwrap();
         assert!(store.mail_messages("inbox", 10).unwrap()[0].is_flagged);
+        assert!(store.mail_messages("inbox", 10).unwrap()[0].is_draft);
         assert!(store.set_mail_flag("m1", false).unwrap());
         assert!(!store.set_mail_flag("m1", false).unwrap());
         assert!(!store.set_mail_flag("nope", true).unwrap());

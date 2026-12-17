@@ -2,7 +2,7 @@
 //! message list and reading pane. Mirrors the layout of new Outlook the way Rusty Teams
 //! mirrors Teams.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use app_base::theme;
 use chrono::{Local, TimeZone};
@@ -16,7 +16,9 @@ use graph::{MailAttachment, NewAttachment, NewMail, Thread, ThreadKind};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sync::{Attachments, Bodies, Found, Outbox, Request, Status, Target};
+use crate::sync::{
+    Attachments, Bodies, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
+};
 use crate::{attachment, compose};
 
 /// Messages read from the cache at first and added by each "Show more".
@@ -38,11 +40,24 @@ fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+/// What a composer starts with.
+struct Start {
+    title: &'static str,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    text: String,
+    thread: Option<Thread>,
+    draft_id: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 enum ComposeKind {
     Blank,
     Reply,
     Forward,
+    Draft,
 }
 
 /// The message being written; it replaces the reading pane.
@@ -57,7 +72,13 @@ struct Compose {
     files: Vec<NewAttachment>,
     /// The message this one answers or forwards.
     thread: Option<Thread>,
+    /// The draft being edited, once it exists on the server.
+    draft_id: Option<String>,
     sending: bool,
+    /// A draft save is running.
+    saving: bool,
+    /// What the last save said, shown next to the buttons.
+    notice: Option<String>,
     error: Option<String>,
 }
 
@@ -84,6 +105,10 @@ pub struct MailView {
     query: String,
     _search: Subscription,
     outbox: Outbox,
+    /// The answer to Edit on a draft, and the draft it brought, waiting for a window.
+    opened: Opened,
+    opening: bool,
+    ready_draft: Option<OpenedDraft>,
     compose: Option<Compose>,
     /// How many messages of the open folder the list reads.
     limit: usize,
@@ -122,11 +147,20 @@ impl MailView {
             query: String::new(),
             _search: subscription,
             outbox,
+            opened: Arc::new(Mutex::new(None)),
+            opening: false,
+            ready_draft: None,
             compose: None,
             limit: LIST_LIMIT,
         };
         view.load();
         view
+    }
+
+    /// Where the sync thread leaves a draft asked for with Edit.
+    pub fn with_opened(mut self, opened: Opened) -> Self {
+        self.opened = opened;
+        self
     }
 
     fn on_search(
@@ -232,20 +266,50 @@ impl MailView {
                 }
             }
         }
-        if self.compose.as_ref().is_some_and(|compose| compose.sending) {
+        if self
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.sending || compose.saving)
+        {
             let result = self.outbox.lock().ok().and_then(|mut outbox| outbox.take());
             let finished = result.is_some();
             match result {
-                Some(Ok(())) => self.compose = None,
+                // A send closes the composer; a save keeps it open on the draft.
+                Some(Ok(id)) => match &mut self.compose {
+                    Some(compose) if compose.saving => {
+                        compose.saving = false;
+                        compose.draft_id = id.or(compose.draft_id.take());
+                        compose.notice = Some("Draft saved".into());
+                    }
+                    _ => self.compose = None,
+                },
                 Some(Err(error)) => {
                     if let Some(compose) = &mut self.compose {
                         compose.sending = false;
+                        compose.saving = false;
                         compose.error = Some(error);
                     }
                 }
                 None => {}
             }
             sent = finished;
+        }
+        if self.opening {
+            let result = self.opened.lock().ok().and_then(|mut opened| opened.take());
+            match result {
+                Some(Ok(draft)) => {
+                    self.opening = false;
+                    self.ready_draft = Some(draft);
+                    sent = true;
+                }
+                Some(Err(error)) => {
+                    self.opening = false;
+                    if let Ok(mut status) = self.status.lock() {
+                        *status = format!("Could not open the draft: {error}");
+                    }
+                }
+                None => {}
+            }
         }
         if full || sent || bodies != self.seen_bodies {
             cx.notify();
@@ -298,7 +362,7 @@ impl MailView {
                     &self.original_text(message),
                 ),
             ),
-            // Reply and Forward need a message.
+            // Reply and Forward need a message; a draft opens through `edit_draft`.
             _ => return,
         };
         let thread = match (kind, &source) {
@@ -312,11 +376,62 @@ impl MailView {
             }),
             _ => None,
         };
+        self.start_compose(
+            Start {
+                title,
+                to,
+                cc: String::new(),
+                bcc: String::new(),
+                subject,
+                text,
+                thread,
+                draft_id: None,
+            },
+            kind,
+            window,
+            cx,
+        );
+    }
+
+    /// Asks the sync thread for a draft in full; the composer opens when it arrives.
+    fn edit_draft(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(wanted) = &self.wanted else { return };
+        if self.opening || self.compose.is_some() {
+            return;
+        }
+        if let Ok(mut opened) = self.opened.lock() {
+            *opened = None;
+        }
+        if wanted.send(Request::OpenDraft(id)).is_ok() {
+            self.opening = true;
+            cx.notify();
+        }
+    }
+
+    fn start_compose(
+        &mut self,
+        start: Start,
+        kind: ComposeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Start {
+            title,
+            to,
+            cc,
+            bcc,
+            subject,
+            text,
+            thread,
+            draft_id,
+        } = start;
         let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name@example.com, …"));
         to_input.update(cx, |input, cx| input.set_value(to, window, cx));
         // ponytail: Cc and Bcc are always shown; Outlook hides them behind links.
         let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+        cc_input.update(cx, |input, cx| input.set_value(cc, window, cx));
         let bcc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
+        bcc_input.update(cx, |input, cx| input.set_value(bcc, window, cx));
         let subject_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a subject"));
         subject_input.update(cx, |input, cx| input.set_value(subject, window, cx));
         let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(10, 30));
@@ -334,7 +449,10 @@ impl MailView {
             body,
             files: Vec::new(),
             thread,
+            draft_id,
             sending: false,
+            saving: false,
+            notice: None,
             error: None,
         });
         cx.notify();
@@ -390,57 +508,61 @@ impl MailView {
         }
     }
 
-    fn send_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(compose) = &self.compose else {
-            return;
-        };
-        if compose.sending {
-            return;
-        }
+    /// The composer's fields as a message. A draft may have no recipient yet; a send may not.
+    fn compose_mail(&self, draft: bool, cx: &Context<Self>) -> Result<NewMail, String> {
+        let compose = self.compose.as_ref().ok_or("nothing to send")?;
         let to = compose.to.read(cx).value().to_string();
-        let cc = compose.cc.read(cx).value().to_string();
-        let bcc = compose.bcc.read(cx).value().to_string();
-        let subject = compose.subject.read(cx).value().to_string();
-        let body = compose.body.read(cx).value().to_string();
-        let files = compose.files.clone();
-        let thread = compose.thread.clone();
-        let lists = compose::recipients(&to).and_then(|to| {
-            Ok((
-                to,
-                compose::optional_recipients(&cc)?,
-                compose::optional_recipients(&bcc)?,
-            ))
-        });
-        let (to, cc, bcc) = match lists {
-            Ok(lists) => lists,
-            Err(error) => {
-                if let Some(compose) = &mut self.compose {
-                    compose.error = Some(error);
-                }
-                cx.notify();
-                return;
-            }
+        let to = if draft {
+            compose::optional_recipients(&to)?
+        } else {
+            compose::recipients(&to)?
         };
-        let draft = NewMail {
-            subject,
-            body,
+        Ok(NewMail {
+            subject: compose.subject.read(cx).value().to_string(),
+            body: compose.body.read(cx).value().to_string(),
             html: false,
             to,
-            cc,
-            bcc,
-            attachments: files,
-            thread,
+            cc: compose::optional_recipients(compose.cc.read(cx).value().as_ref())?,
+            bcc: compose::optional_recipients(compose.bcc.read(cx).value().as_ref())?,
+            attachments: compose.files.clone(),
+            thread: compose.thread.clone(),
+            draft_id: compose.draft_id.clone(),
             save_to_sent: true,
+        })
+    }
+
+    /// Sends the message, or saves it as a draft when `save` is set. The composer waits for the
+    /// answer: a send closes it, a save keeps it open on the draft.
+    fn submit_compose(&mut self, save: bool, cx: &mut Context<Self>) {
+        if self
+            .compose
+            .as_ref()
+            .is_none_or(|compose| compose.sending || compose.saving)
+        {
+            return;
+        }
+        let mail = match self.compose_mail(save, cx) {
+            Ok(mail) => mail,
+            Err(error) => {
+                self.set_compose_error(error, cx);
+                return;
+            }
         };
         match &self.wanted {
             Some(wanted) => {
                 if let Ok(mut outbox) = self.outbox.lock() {
                     *outbox = None;
                 }
-                let _ = wanted.send(Request::Send(draft));
+                let _ = wanted.send(if save {
+                    Request::SaveDraft(mail)
+                } else {
+                    Request::Send(mail)
+                });
                 if let Some(compose) = &mut self.compose {
-                    compose.sending = true;
+                    compose.sending = !save;
+                    compose.saving = save;
                     compose.error = None;
+                    compose.notice = None;
                 }
             }
             // Demo mode has nowhere to send to.
@@ -449,11 +571,16 @@ impl MailView {
         cx.notify();
     }
 
+    fn send_compose(&mut self, cx: &mut Context<Self>) {
+        self.submit_compose(false, cx);
+    }
+
     fn compose_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(compose) = &self.compose else {
             return div().into_any_element();
         };
-        let sending = compose.sending;
+        let sending = compose.sending || compose.saving;
+        let sending_label = compose.sending;
         let field = |label: &'static str, input: AnyElement| {
             h_flex()
                 .gap(px(12.))
@@ -491,7 +618,7 @@ impl MailView {
                 div()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if sending { "Sending…" } else { "Send" }),
+                    .child(if sending_label { "Sending…" } else { "Send" }),
             );
         let attach = h_flex()
             .id("compose-attach")
@@ -557,6 +684,24 @@ impl MailView {
                                 .child(ic(IconName::X, 14., theme::text_muted())),
                         )
                 }));
+        let save = h_flex()
+            .id("compose-save")
+            .h(px(32.))
+            .px(px(12.))
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .when(!sending, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme::row_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_compose(true, cx)))
+            })
+            .child(if compose.saving {
+                "Saving…"
+            } else {
+                "Save draft"
+            });
         let discard = h_flex()
             .id("compose-discard")
             .h(px(32.))
@@ -591,7 +736,14 @@ impl MailView {
                             .font_weight(FontWeight::BOLD)
                             .child(compose.title),
                     )
+                    .children(compose.notice.clone().map(|notice| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(notice)
+                    }))
                     .child(attach)
+                    .child(save)
                     .child(discard)
                     .child(send),
             )
@@ -821,6 +973,12 @@ impl MailView {
             .iter()
             .find(|message| Some(&message.id) == self.selected.as_ref())
             .map(|message| (message.id.clone(), message.is_read, message.is_flagged));
+        let draft = self
+            .messages
+            .iter()
+            .find(|message| Some(&message.id) == self.selected.as_ref())
+            .filter(|message| message.is_draft)
+            .map(|message| message.id.clone());
         let (read_icon, read_label) = match selected {
             Some((_, true, _)) => (IconName::Mail, "Mark as unread"),
             _ => (IconName::MailOpen, "Mark as read"),
@@ -884,6 +1042,10 @@ impl MailView {
                     cx.listener(|this, _, _, cx| this.move_selected(Target::Archive, cx)),
                 ),
             )
+            .children(draft.map(|id| {
+                command("cmd-edit", IconName::Pencil, "Edit")
+                    .on_click(cx.listener(move |this, _, _, cx| this.edit_draft(id.clone(), cx)))
+            }))
             .child(command("cmd-reply", IconName::Reply, "Reply").on_click(
                 cx.listener(|this, _, window, cx| {
                     this.open_compose(ComposeKind::Reply, window, cx)
@@ -1389,7 +1551,27 @@ impl MailView {
 }
 
 impl Render for MailView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A draft asked for with Edit arrived; the composer needs the window to build its inputs.
+        if let Some(draft) = self.ready_draft.take() {
+            if self.compose.is_none() {
+                self.start_compose(
+                    Start {
+                        title: "Draft",
+                        to: draft.to.join(", "),
+                        cc: draft.cc.join(", "),
+                        bcc: draft.bcc.join(", "),
+                        subject: draft.subject,
+                        text: draft.body,
+                        thread: None,
+                        draft_id: Some(draft.id),
+                    },
+                    ComposeKind::Draft,
+                    window,
+                    cx,
+                );
+            }
+        }
         let panes = h_flex()
             .flex_1()
             .min_h_0()
@@ -1692,6 +1874,136 @@ mod tests {
         assert!(view.read_with(cx, |view, _| {
             view.compose.as_ref().is_some_and(|compose| compose.sending)
         }));
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_opens_with_edit_saves_in_place_and_is_sent_by_its_id(cx: &mut TestAppContext) {
+        use crate::sync::{OpenedDraft, Request};
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let opened = Arc::new(Mutex::new(None));
+        let outbox = Arc::new(Mutex::new(None));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                outbox.clone(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_opened(opened.clone())
+        });
+        view.update(cx, |view, cx| {
+            view.select_message("demo-1".into(), cx);
+            for message in &mut view.messages {
+                message.is_draft = message.id == "demo-1";
+            }
+        });
+        while requests.try_recv().is_ok() {}
+
+        view.update(cx, |view, cx| view.edit_draft("demo-1".into(), cx));
+        match requests.try_recv() {
+            Ok(Request::OpenDraft(id)) => assert_eq!(id, "demo-1"),
+            _ => panic!("expected an OpenDraft request"),
+        }
+        *opened.lock().unwrap() = Some(Ok(OpenedDraft {
+            id: "demo-1".into(),
+            to: vec!["a@example.test".into(), "b@example.test".into()],
+            cc: vec!["c@example.test".into()],
+            bcc: Vec::new(),
+            subject: "Plan".into(),
+            body: "First lines".into(),
+        }));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        cx.run_until_parked();
+        let fields = view.read_with(cx, |view, cx| {
+            let compose = view.compose.as_ref().expect("the draft opened");
+            (
+                compose.to.read(cx).value().to_string(),
+                compose.cc.read(cx).value().to_string(),
+                compose.subject.read(cx).value().to_string(),
+                compose.body.read(cx).value().to_string(),
+                compose.draft_id.clone(),
+            )
+        });
+        assert_eq!(fields.0, "a@example.test, b@example.test");
+        assert_eq!(fields.1, "c@example.test");
+        assert_eq!(
+            (fields.2.as_str(), fields.3.as_str()),
+            ("Plan", "First lines")
+        );
+        assert_eq!(fields.4.as_deref(), Some("demo-1"));
+
+        // Save keeps the composer open and answers with the draft's id.
+        view.update(cx, |view, cx| view.submit_compose(true, cx));
+        match requests.try_recv() {
+            Ok(Request::SaveDraft(mail)) => {
+                assert_eq!(mail.draft_id.as_deref(), Some("demo-1"));
+                assert_eq!(mail.to, ["a@example.test", "b@example.test"]);
+            }
+            _ => panic!("expected a SaveDraft request"),
+        }
+        *outbox.lock().unwrap() = Some(Ok(Some("demo-1".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let compose = view.compose.as_ref().expect("a save keeps the composer");
+            assert!(!compose.saving);
+            assert_eq!(compose.notice.as_deref(), Some("Draft saved"));
+        });
+
+        // Send names the draft and closes the composer when the server says yes.
+        view.update(cx, |view, cx| view.send_compose(cx));
+        match requests.try_recv() {
+            Ok(Request::Send(mail)) => assert_eq!(mail.draft_id.as_deref(), Some("demo-1")),
+            _ => panic!("expected a Send request"),
+        }
+        *outbox.lock().unwrap() = Some(Ok(None));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_can_be_saved_without_a_recipient(cx: &mut TestAppContext) {
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_compose(super::ComposeKind::Blank, window, cx)
+            })
+        });
+        view.update(cx, |view, cx| view.send_compose(cx));
+        assert!(requests.try_recv().is_err(), "a send needs a recipient");
+        view.update(cx, |view, cx| view.submit_compose(true, cx));
+        match requests.try_recv() {
+            Ok(Request::SaveDraft(mail)) => {
+                assert!(mail.to.is_empty() && mail.draft_id.is_none())
+            }
+            _ => panic!("expected a SaveDraft request"),
+        }
     }
 
     #[gpui_kit::test]
