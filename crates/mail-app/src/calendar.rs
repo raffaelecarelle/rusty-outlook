@@ -157,7 +157,8 @@ pub fn meeting_link(text: &str) -> Option<String> {
         let after = &link["https://".len()..];
         let (host, path) = after.split_once('/').unwrap_or((after, ""));
         let zoom = (host == "zoom.us" || host.ends_with(".zoom.us")) && path.starts_with("j/");
-        let teams = (host == "teams.microsoft.com" && path.starts_with("l/meetup-join/"))
+        let teams = (host == "teams.microsoft.com"
+            && (path.starts_with("l/meetup-join/") || path.starts_with("meet/")))
             || (host == "teams.live.com" && path.starts_with("meet/"));
         if zoom || teams {
             return Some(link);
@@ -429,6 +430,10 @@ mod tests {
         assert_eq!(
             meeting_link("https://teams.microsoft.com.evil.test/l/meetup-join/x"),
             None
+        );
+        assert_eq!(
+            meeting_link("Join: https://teams.microsoft.com/meet/123?p=a\nID").as_deref(),
+            Some("https://teams.microsoft.com/meet/123?p=a")
         );
         assert_eq!(meeting_link("https://teams.microsoft.com/other"), None);
         assert_eq!(meeting_link("nothing here"), None);

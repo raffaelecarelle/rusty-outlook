@@ -477,6 +477,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                         );
                         with_link += usize::from(detail.body.as_ref().is_some_and(|b| {
                             b.content.contains("teams.microsoft.com/l/meetup-join")
+                                || b.content.contains("teams.microsoft.com/meet/")
                                 || b.content.contains("zoom.us/j/")
                         }));
                         with_answer += usize::from(
