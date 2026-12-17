@@ -449,6 +449,11 @@ impl OutlookMail {
         self.get_page(link, Some(PREFER_DELTA)).await
     }
 
+    /// Like [`Self::delta_at`] but the items stay raw JSON, to look at their real shape.
+    pub async fn delta_values(&self, link: &str) -> Result<MailPage<Value>> {
+        self.get_page(link, Some(PREFER_DELTA)).await
+    }
+
     /// The message with its body.
     pub async fn message(&self, id: &str) -> Result<MailMessage> {
         let url = message_url(id);

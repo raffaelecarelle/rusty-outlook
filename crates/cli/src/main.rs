@@ -31,6 +31,12 @@ enum Command {
     MailFolders,
     /// Outlook: send one mail to the mailbox itself, then toggle its read flag. Changes the mailbox.
     MailSelftest,
+    /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
+    /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
+    /// the next round and prints the shape of what it brings (key names, never values).
+    MailDeltaDeletion {
+        folder: String,
+    },
     /// Outlook: search every folder on the server; counts only, no subjects or senders.
     MailSearch {
         query: String,
@@ -84,6 +90,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::RestGet { .. }
             | Command::MailSelftest
             | Command::MailSearch { .. }
+            | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
     ) {
         let session =
@@ -100,6 +107,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::RestGet { .. }
         | Command::MailSelftest
         | Command::MailSearch { .. }
+        | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
             unreachable!()
         }
@@ -207,6 +215,82 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     body.get("@odata.nextLink").is_some(),
                     body.get("@odata.deltaLink").is_some()
                 );
+            }
+        }
+        Command::MailDeltaDeletion { folder } => {
+            let mail = graph::OutlookMail::new(session);
+            let wanted = folder.to_lowercase();
+            let target = mail
+                .folders()
+                .await?
+                .into_iter()
+                .find(|f| f.display_name.to_lowercase().contains(&wanted))
+                .ok_or("no such folder")?;
+            if target.total_item_count > 200 {
+                return Err(format!(
+                    "{} has too many messages for this probe",
+                    target.display_name
+                )
+                .into());
+            }
+            // A round ends only at an empty page (see `mail-sync`); collect what it carries.
+            let round =
+                async |first: Option<String>| -> graph::Result<(Vec<serde_json::Value>, String)> {
+                    let mut page = match &first {
+                    Some(link) => mail.delta_values(link).await?,
+                    None => mail.delta_values(&format!(
+                        "https://outlook.office.com/api/v2.0/me/mailfolders/{}/messages?$select=Id,Subject",
+                        target.id
+                    )).await?,
+                };
+                    let mut items = Vec::new();
+                    loop {
+                        let had = !page.items.is_empty();
+                        items.append(&mut page.items);
+                        if let Some(next) = page.next_link.take() {
+                            page = mail.delta_values(&next).await?;
+                        } else if let Some(link) = page.delta_link.take() {
+                            if had {
+                                page = mail.delta_values(&link).await?;
+                            } else {
+                                return Ok((items, link));
+                            }
+                        } else {
+                            return Err(graph::Error::Decode("round without a link".into()));
+                        }
+                    }
+                };
+            let (items, link) = round(None).await?;
+            println!("round 1: {} items", items.len());
+            let victim = items.iter().find(|item| {
+                item["Subject"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("rusty-outlook selftest"))
+            });
+            let Some(victim) = victim else {
+                println!("no selftest message in this folder; nothing moved");
+                return Ok(());
+            };
+            let id = victim["Id"].as_str().unwrap_or_default().to_owned();
+            mail.move_to(&id, "DeletedItems").await?;
+            println!("moved one selftest message to Deleted Items");
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let (items, _) = round(Some(link)).await?;
+            println!("round 2: {} items", items.len());
+            for item in &items {
+                let mut keys: Vec<&String> = item
+                    .as_object()
+                    .map(|o| o.keys().collect())
+                    .unwrap_or_default();
+                keys.sort();
+                println!("  keys: {keys:?}");
+                for marker in ["reason", "@removed", "@odata.type"] {
+                    if let Some(value) = item.get(marker) {
+                        println!("  {marker} = {value}");
+                    }
+                }
+                let same = item["Id"].as_str().or(item["id"].as_str()) == Some(id.as_str());
+                println!("  is the moved message's id: {same}");
             }
         }
         Command::MailSearch { query } => {
