@@ -102,6 +102,8 @@ pub enum Request {
     /// Change the title, times and place of this event; the answer lands as `Updated`.
     /// The guest list goes too when it is `Some`.
     UpdateEvent(String, NewEvent, Option<Vec<graph::Guest>>),
+    /// Moves a timed event to other times (start, end), changing nothing else.
+    RescheduleEvent(String, DateTime<Utc>, DateTime<Utc>),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -238,6 +240,7 @@ async fn serve(
         let mut wanted_created = Vec::new();
         let mut wanted_deleted = Vec::new();
         let mut wanted_updated = Vec::new();
+        let mut wanted_moved = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -260,6 +263,7 @@ async fn serve(
                 Request::CreateEvent(event, source) => wanted_created.push((event, source)),
                 Request::DeleteEvent(id) => wanted_deleted.push(id),
                 Request::UpdateEvent(id, event, guests) => wanted_updated.push((id, event, guests)),
+                Request::RescheduleEvent(id, start, end) => wanted_moved.push((id, start, end)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -368,6 +372,15 @@ async fn serve(
         for (id, event, guests) in wanted_updated {
             let result = mail
                 .update_event(&id, &event, guests.as_deref())
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Updated(id, result));
+            }
+        }
+        for (id, start, end) in wanted_moved {
+            let result = mail
+                .reschedule_event(&id, start, end)
                 .await
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {

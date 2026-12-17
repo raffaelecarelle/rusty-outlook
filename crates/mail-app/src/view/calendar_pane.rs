@@ -1,6 +1,6 @@
 //! The Calendar tab: one week as a grid, read only.
 
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 
 use super::*;
 use crate::calendar::{self, Detail, Event, Kind, ShowAs};
@@ -38,6 +38,33 @@ pub enum DetailState {
     Loading,
     Ready(Detail),
     Failed(String),
+}
+
+/// An event being dragged over the day columns (index into `events`).
+#[derive(Clone)]
+pub struct DraggedEvent {
+    index: usize,
+}
+
+/// What follows the pointer while an event is dragged.
+struct DragGhost(String);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(theme::color(BLUE_FILL))
+            .text_color(white())
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+/// A start time on the grid, to the quarter hour and inside the day.
+pub(super) fn snap(minutes: i64) -> i64 {
+    ((minutes + 7).div_euclid(15) * 15).clamp(0, 24 * 60 - 15)
 }
 
 /// Where the deletion of the event on show stands.
@@ -92,6 +119,71 @@ fn week_label(monday: NaiveDate) -> String {
 }
 
 impl MailView {
+    /// A timed event of a calendar that takes changes can be dragged to other times.
+    // ponytail: an invitation of someone else is draggable too; the server refuses it and the
+    // move is undone with the reason.
+    pub(super) fn movable(&self, event: &Event) -> bool {
+        !event.all_day
+            && !event.cancelled
+            && self
+                .calendars
+                .get(event.calendar)
+                .is_some_and(|entry| entry.can_edit)
+    }
+
+    /// The dragged event is dropped where `drag_over` says: it keeps its length.
+    pub(super) fn drop_event(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((day, minutes)) = self.drag_over.take() else {
+            return;
+        };
+        let Some(event) = self.events.get(index).cloned() else {
+            return;
+        };
+        if !self.movable(&event) || self.moving.is_some() {
+            return;
+        }
+        let start = (self.week + Duration::days(day as i64))
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_default()
+            + Duration::minutes(minutes);
+        let end = start + (event.end - event.start);
+        if start == event.start {
+            return;
+        }
+        let utc = |time| {
+            Local
+                .from_local_datetime(&time)
+                .earliest()
+                .map(|local| local.with_timezone(&Utc))
+        };
+        let (Some(from), Some(to)) = (utc(start), utc(end)) else {
+            self.move_failed = Some("that time does not exist on that day".into());
+            cx.notify();
+            return;
+        };
+        self.move_failed = None;
+        match &self.wanted {
+            Some(wanted) => {
+                if wanted
+                    .send(Request::RescheduleEvent(event.id.clone(), from, to))
+                    .is_err()
+                {
+                    return;
+                }
+                self.moving = Some(event.id);
+            }
+            // Demo mode has no server.
+            None => {}
+        }
+        // It shows where it was dropped; the server's answer only undoes it when it refuses.
+        if let Some(moved) = self.events.get_mut(index) {
+            moved.start = start;
+            moved.end = end;
+        }
+        self.selected_event = None;
+        cx.notify();
+    }
+
     /// Shows the week of `monday` and asks for its events.
     pub(super) fn show_week(&mut self, monday: NaiveDate, cx: &mut Context<Self>) {
         self.week = monday;
@@ -380,6 +472,12 @@ impl MailView {
                 .hover(|button| button.bg(theme::row_hover()))
         };
         let status = match &self.calendar_state {
+            _ if self.move_failed.is_some() => {
+                format!(
+                    "Could not move the event: {}",
+                    self.move_failed.as_deref().unwrap_or("")
+                )
+            }
             CalendarState::Loading => "Loading…".to_owned(),
             CalendarState::Failed(error) => format!("Could not read the calendar: {error}"),
             _ if self.calendar_failed == 1 => "One calendar could not be read".to_owned(),
@@ -593,6 +691,20 @@ impl MailView {
                 .min_w_0()
                 .h(px(height))
                 .relative()
+                .on_drag_move::<DraggedEvent>(cx.listener(
+                    move |this, moved: &DragMoveEvent<DraggedEvent>, _, _| {
+                        if moved.bounds.contains(&moved.event.position) {
+                            let y = f32::from(
+                                moved.event.position.y - moved.bounds.origin.y - this.drag_grab,
+                            );
+                            let minutes = FIRST_HOUR * 60 + (y * 60. / HOUR_HEIGHT).round() as i64;
+                            this.drag_over = Some((day, snap(minutes)));
+                        }
+                    },
+                ))
+                .on_drop::<DraggedEvent>(cx.listener(|this, dragged: &DraggedEvent, _, cx| {
+                    this.drop_event(dragged.index, cx)
+                }))
                 .border_l_1()
                 .border_color(theme::border())
                 .children((0..LAST_HOUR - FIRST_HOUR).map(|row| {
@@ -627,6 +739,21 @@ impl MailView {
                                 div()
                                     .id(format!("event-{}-{}", block.event, block.day))
                                     .cursor_pointer()
+                                    .when(self.movable(event), |block_div| {
+                                        let view = cx.entity();
+                                        let title = event.title.clone();
+                                        block_div.on_drag(
+                                            DraggedEvent { index: block.event },
+                                            move |_, offset, _, cx| {
+                                                view.update(cx, |this, _| {
+                                                    this.drag_grab = offset.y;
+                                                    this.drag_over = None;
+                                                });
+                                                let title = title.clone();
+                                                cx.new(|_| DragGhost(title))
+                                            },
+                                        )
+                                    })
                                     .on_click({
                                         let index = block.event;
                                         cx.listener(move |this, _, _, cx| {

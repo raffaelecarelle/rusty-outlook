@@ -155,6 +155,14 @@ pub struct MailView {
     event_detail: DetailState,
     respond_state: RespondState,
     delete_state: DeleteState,
+    /// An event on the move: its id until the server answers.
+    moving: Option<String>,
+    /// Where the dragged event would land: the day (0 is Monday) and the minute it starts at.
+    drag_over: Option<(usize, i64)>,
+    /// How far below the top of its block the pointer took the dragged event.
+    drag_grab: Pixels,
+    /// Why the last move did not happen.
+    move_failed: Option<String>,
     /// The calendars to pick from, and which of them show.
     calendars: Vec<calendar::Entry>,
     /// How many calendars of the week on show could not be read.
@@ -227,6 +235,10 @@ impl MailView {
             event_detail: DetailState::Loading,
             respond_state: RespondState::Idle,
             delete_state: DeleteState::Idle,
+            moving: None,
+            drag_over: None,
+            drag_grab: px(0.),
+            move_failed: None,
             calendars: calendar::placeholder(),
             calendar_failed: 0,
             event_form: None,
@@ -3611,6 +3623,186 @@ mod tests {
                 );
             }
             _ => panic!("expected a CreateEvent request"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_dragged_event_moves_keeps_its_length_and_comes_back_when_refused(cx: &mut TestAppContext) {
+        use chrono::{Duration, Local, TimeZone};
+        use graph::{CalendarEvent, EventTime};
+
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let monday = view.read_with(cx, |view, _| view.week);
+        let (from, _) = crate::calendar::range(monday);
+        let time = |minutes: i64| EventTime {
+            date_time: (from + Duration::minutes(minutes))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![CalendarEvent {
+                id: "m".into(),
+                subject: Some("Sync".into()),
+                start: time(10 * 60),
+                end: time(11 * 60 + 30),
+                is_all_day: false,
+                is_cancelled: false,
+                location: None,
+                organizer: None,
+                show_as: None,
+                calendar: 0,
+            }]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+        let before = view.read_with(cx, |view, _| view.events[0].clone());
+
+        // Dropped on Wednesday at 14:00: the event is there at once and the request carries the
+        // new instants, one and a half hours apart.
+        view.update(cx, |view, cx| {
+            view.drag_over = Some((2, 14 * 60));
+            view.drop_event(0, cx);
+        });
+        let moved = view.read_with(cx, |view, _| view.events[0].clone());
+        let at = (monday + Duration::days(2)).and_hms_opt(14, 0, 0).unwrap();
+        assert_eq!(moved.start, at);
+        assert_eq!(moved.end - moved.start, before.end - before.start);
+        match requests.try_recv() {
+            Ok(Request::RescheduleEvent(id, start, end)) => {
+                assert_eq!(id, "m");
+                assert_eq!(start, Local.from_local_datetime(&at).earliest().unwrap());
+                assert_eq!(end - start, Duration::minutes(90));
+            }
+            _ => panic!("expected a RescheduleEvent request"),
+        }
+
+        // The server accepts: no new read of the week (it could still show the old times).
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Updated("m".into(), Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(requests.try_recv().is_err());
+        assert_eq!(view.read_with(cx, |view, _| view.events[0].start), at);
+
+        // Dropped on the same place, nothing goes out; a refusal reads the week again and says why.
+        view.update(cx, |view, cx| {
+            view.drag_over = Some((2, 14 * 60));
+            view.drop_event(0, cx);
+        });
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| {
+            view.drag_over = Some((3, 9 * 60));
+            view.drop_event(0, cx);
+        });
+        while requests.try_recv().is_ok() {}
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Updated("m".into(), Err("no right".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.move_failed.as_deref(), Some("no right"));
+            assert!(view.moving.is_none());
+        });
+        assert!(matches!(requests.try_recv(), Ok(Request::Events(..))));
+    }
+
+    #[test]
+    fn a_drop_snaps_to_the_quarter_hour_inside_the_day() {
+        use super::calendar_pane::snap;
+        assert_eq!(snap(9 * 60 + 7), 9 * 60);
+        assert_eq!(snap(9 * 60 + 8), 9 * 60 + 15);
+        assert_eq!(snap(-40), 0);
+        assert_eq!(snap(30 * 60), 24 * 60 - 15);
+    }
+
+    #[gpui_kit::test]
+    fn the_description_goes_only_when_it_changed_and_can_be_edited(cx: &mut TestAppContext) {
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let index = view.read_with(cx, |view, _| {
+            view.events
+                .iter()
+                .position(|event| event.title == "Design review")
+                .unwrap()
+        });
+        // The demo has no server, so the detail is there at once; then the requests go to the test.
+        view.update(cx, |view, cx| {
+            view.select_event(index, cx);
+            view.wanted = Some(wanted);
+        });
+
+        // The demo detail of an own event holds text and no meeting link: the form shows it.
+        cx.update(|window, app| view.update(app, |view, cx| view.edit_selected(window, cx)));
+        view.read_with(cx, |view, cx| {
+            let form = view.event_form.as_ref().unwrap();
+            assert!(form.body_editable);
+            assert_eq!(form.body.read(cx).value().as_ref(), form.body_initial);
+            assert!(!form.body_initial.is_empty());
+        });
+        // Untouched, the description stays out of the request.
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::UpdateEvent(_, event, _)) => assert!(!event.body_changed),
+            _ => panic!("expected an UpdateEvent request"),
+        }
+        // Changed, it goes.
+        view.update(cx, |view, cx| {
+            view.event_form.as_mut().unwrap().sending = false;
+            cx.notify()
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.event_form.as_ref().unwrap();
+                form.body
+                    .update(cx, |body, cx| body.set_value("New agenda", window, cx));
+            })
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::UpdateEvent(_, event, _)) => {
+                assert!(event.body_changed);
+                assert_eq!(event.body, "New agenda");
+            }
+            _ => panic!("expected an UpdateEvent request"),
         }
     }
 

@@ -126,6 +126,9 @@ pub struct NewEvent {
     /// A whole-day event: `start` is the local midnight that opens its first day and `end` the
     /// local midnight after its last.
     pub all_day: bool,
+    /// For an update: `body` replaces the description. Off, the description is left alone (the text
+    /// on show is flattened, so sending it back would lose the formatting).
+    pub body_changed: bool,
 }
 
 fn utc_text(time: DateTime<Utc>) -> serde_json::Value {
@@ -196,8 +199,7 @@ pub struct Guest {
     pub kind: String,
 }
 
-/// The fields of an event that the form edits. The description is left alone (the text on show is
-/// flattened). The guests go only with `guests`: a PATCH of `Attendees` replaces the whole list, and
+/// The fields of an event that the form edits. The description goes only with `body_changed`. The guests go only with `guests`: a PATCH of `Attendees` replaces the whole list, and
 /// the server sends invitations to the added and cancellations to the removed.
 pub(crate) fn update_event_body(event: &NewEvent, guests: Option<&[Guest]>) -> serde_json::Value {
     let (start, end) = when_json(event, &local_zone());
@@ -209,6 +211,9 @@ pub(crate) fn update_event_body(event: &NewEvent, guests: Option<&[Guest]>) -> s
         // An empty name clears the place.
         "Location": { "DisplayName": event.location },
     });
+    if event.body_changed {
+        body["Body"] = json!({ "ContentType": "Text", "Content": event.body });
+    }
     if let Some(guests) = guests {
         body["Attendees"] = guests
             .iter()
@@ -218,6 +223,11 @@ pub(crate) fn update_event_body(event: &NewEvent, guests: Option<&[Guest]>) -> s
             .collect();
     }
     body
+}
+
+/// The times alone: moving an event leaves everything else as it is.
+pub(crate) fn reschedule_body(start: DateTime<Utc>, end: DateTime<Utc>) -> serde_json::Value {
+    json!({ "Start": utc_text(start), "End": utc_text(end) })
 }
 
 /// Where an event is created in `source`.
@@ -405,8 +415,8 @@ impl OutlookMail {
         self.create_event_in(&CalendarSource::Default, event).await
     }
 
-    /// Changes the title, times and place of an event (`event.attendees` and `event.body` are not
-    /// sent) and, with `guests`, replaces its guest list. The server tells the guests when the
+    /// Changes the title, times and place of an event (`event.attendees` is not sent, `event.body`
+    /// only with `body_changed`) and, with `guests`, replaces its guest list. The server tells the guests when the
     /// owner organized it.
     pub async fn update_event(
         &self,
@@ -422,6 +432,26 @@ impl OutlookMail {
                 &url,
                 &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
                 Some(update_event_body(event, guests)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Moves a timed event to other times, changing nothing else.
+    pub async fn reschedule_event(
+        &self,
+        id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<()> {
+        let url = event_url(id);
+        crate::mail::ensure_outlook_url(&url)?;
+        self.session
+            .request(
+                Method::Patch,
+                &url,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+                Some(reschedule_body(start, end)),
             )
             .await?;
         Ok(())
@@ -574,6 +604,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_sends_only_the_times_and_the_description_only_when_it_changed() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 18, 9, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+        assert_eq!(
+            reschedule_body(start, end),
+            json!({
+                "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
+                "End": {"DateTime": "2026-12-18T10:00:00", "TimeZone": "UTC"},
+            })
+        );
+        let mut event = NewEvent {
+            subject: "Plan".into(),
+            start,
+            end,
+            location: String::new(),
+            attendees: Vec::new(),
+            body: "Agenda".into(),
+            all_day: false,
+            body_changed: false,
+        };
+        assert!(update_event_body(&event, None).get("Body").is_none());
+        event.body_changed = true;
+        assert_eq!(
+            update_event_body(&event, None)["Body"],
+            json!({"ContentType": "Text", "Content": "Agenda"})
+        );
+    }
+
+    #[test]
     fn a_whole_day_event_goes_as_midnight_dates_in_the_named_zone() {
         use chrono::{Local, TimeZone};
 
@@ -591,6 +650,7 @@ mod tests {
             attendees: Vec::new(),
             body: String::new(),
             all_day: true,
+            body_changed: false,
         };
         let (start, end) = when_json(&event, "Europe/Rome");
         assert_eq!(
@@ -721,6 +781,7 @@ mod tests {
             attendees: Vec::new(),
             body: String::new(),
             all_day: false,
+            body_changed: false,
         };
         assert_eq!(
             new_event_body(&event),
@@ -768,6 +829,7 @@ mod tests {
             attendees: vec!["ann@example.test".into()],
             body: "kept out".into(),
             all_day: false,
+            body_changed: false,
         };
         assert_eq!(
             update_event_body(&update, None),

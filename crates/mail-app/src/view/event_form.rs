@@ -22,6 +22,10 @@ pub(super) struct EventForm {
     pub(super) location: Entity<InputState>,
     pub(super) attendees: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
+    /// The description when the form opened; it goes to the server only when it changes.
+    pub(super) body_initial: String,
+    /// The description of the event can be edited (it is whole and holds no meeting link).
+    pub(super) body_editable: bool,
     /// The request is out; the form waits for the answer.
     pub(super) sending: bool,
     /// The week the new event is in, to show it once it exists.
@@ -164,10 +168,17 @@ impl MailView {
         let end = time_field(to, cx, window);
         let location = input(place, "Optional", cx, window);
         let attendees = input(invited, "Optional: name@example.com, …", cx, window);
+        // An event in edit has its description in the detail that is on show.
+        let (body_initial, body_editable) = match (&edit, &self.event_detail) {
+            (Some(_), DetailState::Ready(detail)) => (detail.body.clone(), detail.body_editable),
+            _ => (String::new(), true),
+        };
         let body = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(4, 10)
-                .placeholder("Add a description")
+                .placeholder("Add a description");
+            state.set_value(body_initial.clone(), window, cx);
+            state
         });
         title.update(cx, |input, cx| input.focus(window, cx));
         self.selected_event = None;
@@ -191,6 +202,8 @@ impl MailView {
             location,
             attendees,
             body,
+            body_initial,
+            body_editable,
             sending: false,
             monday: self.week,
             calendar,
@@ -234,6 +247,11 @@ impl MailView {
             body: &body,
             all_day: form.all_day,
             until: &until,
+        })
+        .map(|mut event| {
+            // ponytail: a changed description goes as plain text; a formatted one is flattened.
+            event.body_changed = form.editing.is_some() && body.trim() != form.body_initial.trim();
+            event
         })
     }
 
@@ -345,6 +363,17 @@ impl MailView {
 
     /// The server answered an edit of `id`.
     pub(super) fn event_updated(&mut self, id: &str, result: Result<(), String>) {
+        // The answer to a drag: nothing to read again unless the server refused (a read right after
+        // a write may still return the old times).
+        if self.moving.as_deref() == Some(id) {
+            self.moving = None;
+            if let Err(error) = result {
+                self.move_failed = Some(error);
+                self.calendar_state = CalendarState::Loading;
+                self.load_week();
+            }
+            return;
+        }
         let Some(form) = &mut self.event_form else {
             return;
         };
@@ -526,8 +555,7 @@ impl MailView {
                         })
                         .child(field("Where", plain(&form.location)))
                         .child(field("Invite", plain(&form.attendees)))
-                        // ponytail: the description is set on a new event, not edited.
-                        .when(!editing, |panel| {
+                        .when(!editing || form.body_editable, |panel| {
                             panel.child(
                                 div()
                                     .id("event-body")
@@ -539,7 +567,9 @@ impl MailView {
                                     ),
                             )
                         })
-                        .when(editing, |panel| panel.child(div().flex_1()))
+                        .when(editing && !form.body_editable, |panel| {
+                            panel.child(div().flex_1())
+                        })
                         .children(form.error.clone().map(|error| {
                             div()
                                 .text_size(px(12.))

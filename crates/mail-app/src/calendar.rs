@@ -209,6 +209,9 @@ pub struct Detail {
     pub can_respond: bool,
     /// The owner organized it and invited people: deleting it sends them a cancellation.
     pub notifies: bool,
+    /// The description can be edited from the form: its text is whole (not cut) and holds no
+    /// online-meeting link, whose join block would be flattened by a rewrite.
+    pub body_editable: bool,
 }
 
 /// Longest body shown; the rest is cut.
@@ -269,6 +272,7 @@ impl Detail {
                 })
                 .collect(),
             body: text.trim().chars().take(BODY_LIMIT).collect(),
+            body_editable: text.trim().chars().count() <= BODY_LIMIT && meeting_link(raw).is_none(),
             link: meeting_link(raw),
             can_respond: event.is_organizer != Some(true),
             notifies: event.is_organizer == Some(true) && !event.attendees.is_empty(),
@@ -377,6 +381,7 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         attendees: crate::compose::optional_recipients(form.attendees)?,
         body: form.body.trim().to_owned(),
         all_day: form.all_day,
+        body_changed: false,
     })
 }
 
