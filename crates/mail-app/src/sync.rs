@@ -48,6 +48,9 @@ pub enum CalendarAnswer {
     Responded(String, Rsvp, Result<(), String>),
     /// A new event was created (its id) or not.
     Created(Result<String, String>),
+    /// The owner's contacts (and whether the book was longer than what was read), or why not. The
+    /// calendar queue carries it too: it is the one the window already polls for other REST data.
+    People(Result<(Vec<graph::Contact>, bool), String>),
     /// An event was changed (its id) or not.
     Updated(String, Result<(), String>),
     /// An event was deleted (its id) or not.
@@ -86,6 +89,8 @@ pub enum Request {
     Events(DateTime<Utc>, DateTime<Utc>, Vec<(usize, CalendarSource)>),
     /// List the calendars to pick from; the answer lands in the `Calendar` as `List`.
     Calendars,
+    /// Read the contacts; the answer lands in the `Calendar` as `People`.
+    Contacts,
     /// Read this event in full (attendees, body); the answer lands in the `Calendar`.
     EventDetail(String),
     /// Answer this invitation; the answer lands in the `Calendar` as `Responded`.
@@ -227,6 +232,7 @@ async fn serve(
             (None, None, None, None);
         let mut wanted_events = None;
         let mut wanted_list = false;
+        let mut wanted_people = false;
         let mut wanted_detail = None;
         let mut wanted_answers = Vec::new();
         let mut wanted_created = Vec::new();
@@ -248,6 +254,7 @@ async fn serve(
                 Request::Search(query) => wanted_search = Some(query),
                 Request::Events(from, to, sources) => wanted_events = Some((from, to, sources)),
                 Request::Calendars => wanted_list = true,
+                Request::Contacts => wanted_people = true,
                 Request::EventDetail(id) => wanted_detail = Some(id),
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
                 Request::CreateEvent(event, source) => wanted_created.push((event, source)),
@@ -314,6 +321,12 @@ async fn serve(
                     let _ = store.remove_mail(&id);
                 }
                 Err(error) => say(status, format!("Could not move the message: {error}")),
+            }
+        }
+        if wanted_people {
+            let result = mail.contacts().await.map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::People(result));
             }
         }
         if wanted_list {

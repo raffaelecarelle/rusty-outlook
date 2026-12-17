@@ -61,6 +61,9 @@ enum Command {
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
     /// status codes, never names or addresses.
     CalendarList,
+    /// Outlook: reads the contacts with `OutlookMail::contacts`. Read only; prints counts and how
+    /// many have a name, an address, a company, a phone; never a name or an address.
+    ContactsList,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -134,6 +137,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::CalendarRespondCheck
             | Command::CalendarCreateCheck { .. }
             | Command::CalendarList
+            | Command::ContactsList
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -157,6 +161,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::CalendarRespondCheck
         | Command::CalendarCreateCheck { .. }
         | Command::CalendarList
+        | Command::ContactsList
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -526,6 +531,31 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             println!("with a body: {with_body}");
             println!("with a meeting link in the body: {with_link}");
             println!("with the owner's answer: {with_answer}");
+        }
+        Command::ContactsList => {
+            let mail = graph::OutlookMail::new(session);
+            let (list, more) = mail.contacts().await?;
+            let count =
+                |has: &dyn Fn(&graph::Contact) -> bool| list.iter().filter(|c| has(c)).count();
+            println!("contacts read: {}", list.len());
+            println!("book longer than what was read: {more}");
+            println!("with an address: {}", count(&|c| !c.emails.is_empty()));
+            println!("with several addresses: {}", count(&|c| c.emails.len() > 1));
+            println!("with a company: {}", count(&|c| !c.company.is_empty()));
+            println!("with a job title: {}", count(&|c| !c.job_title.is_empty()));
+            println!("with a phone: {}", count(&|c| !c.phones.is_empty()));
+            println!(
+                "named after their address: {}",
+                count(&|c| c.emails.first() == Some(&c.name))
+            );
+            let mut sorted = list
+                .iter()
+                .map(|c| c.name.to_lowercase())
+                .collect::<Vec<_>>();
+            let in_order = sorted.windows(2).all(|w| w[0] <= w[1]);
+            sorted.dedup();
+            println!("in name order: {in_order}");
+            println!("distinct names: {}", sorted.len());
         }
         Command::CalendarList => {
             use serde_json::Value;

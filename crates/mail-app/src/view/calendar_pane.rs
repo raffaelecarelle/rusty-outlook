@@ -251,6 +251,10 @@ impl MailView {
                     }
                     changed = true;
                 }
+                CalendarAnswer::People(result) => {
+                    self.contacts_read(result);
+                    changed = true;
+                }
                 CalendarAnswer::Updated(id, result) => {
                     self.event_updated(&id, result);
                     changed = true;

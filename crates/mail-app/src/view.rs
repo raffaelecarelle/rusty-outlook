@@ -4,6 +4,7 @@
 
 mod calendar_pane;
 mod event_form;
+mod people_pane;
 
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +50,7 @@ fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
 enum Section {
     Mail,
     Calendar,
+    People,
 }
 
 /// The sign-in the window waits for: what to tell the user meanwhile, and the mailbox once it
@@ -130,6 +132,14 @@ pub struct MailView {
     /// The answer to Edit on a draft, and the draft it brought, waiting for a window.
     opened: Opened,
     section: Section,
+    /// The contacts, what the read of them is doing, whether the book was longer than what was
+    /// read, the search box and the contact on show (its id).
+    people: Vec<graph::Contact>,
+    people_state: CalendarState,
+    people_more: bool,
+    people_search: Entity<InputState>,
+    selected_person: Option<String>,
+    _people_search: Subscription,
     /// The Monday of the week the calendar shows, its events and what the server said.
     week: chrono::NaiveDate,
     events: Vec<crate::calendar::Event>,
@@ -169,6 +179,13 @@ impl MailView {
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search this folder"));
         let subscription = cx.subscribe_in(&search, window, Self::on_search);
+        let people_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search people"));
+        let people_subscription =
+            cx.subscribe_in(&people_search, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let mut view = MailView {
             store,
             folders: Vec::new(),
@@ -190,6 +207,12 @@ impl MailView {
             outbox,
             opened: Arc::new(Mutex::new(None)),
             section: Section::Mail,
+            people: Vec::new(),
+            people_state: CalendarState::Idle,
+            people_more: false,
+            people_search,
+            selected_person: None,
+            _people_search: people_subscription,
             week: crate::calendar::monday_of(Local::now().date_naive()),
             events: Vec::new(),
             calendar_state: CalendarState::Idle,
@@ -1025,7 +1048,6 @@ impl MailView {
                         .child(label),
                 )
         };
-        // ponytail: People is a placeholder until that tab exists.
         v_flex()
             .w(px(RAIL_WIDTH))
             .h_full()
@@ -1048,7 +1070,10 @@ impl MailView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
-            .child(item(IconName::Users, "People", false))
+            .child(
+                item(IconName::Users, "People", self.section == Section::People)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_people(cx))),
+            )
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1714,6 +1739,22 @@ impl Render for MailView {
         }
         if let Some(pending) = &self.pending {
             return self.signin_screen(pending).into_any_element();
+        }
+        if self.section == Section::People {
+            return v_flex()
+                .size_full()
+                .bg(theme::background())
+                .text_color(theme::text())
+                .text_size(px(14.))
+                .child(self.title_bar())
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.rail(cx))
+                        .child(self.people_pane(cx)),
+                )
+                .into_any_element();
         }
         if self.section == Section::Calendar {
             return v_flex()
@@ -2731,6 +2772,94 @@ mod tests {
             ),
             _ => panic!("expected the week to be read again"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_people_tab_reads_the_contacts_once_and_shows_what_the_server_said(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{CalendarState, Section};
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        // Opening the tab asks once; opening it again while the answer is out asks nothing.
+        view.update(cx, |view, cx| view.open_people(cx));
+        view.update(cx, |view, cx| view.open_people(cx));
+        assert!(matches!(requests.try_recv(), Ok(Request::Contacts)));
+        assert!(requests.try_recv().is_err());
+        assert!(view.read_with(cx, |view, _| view.section == Section::People));
+
+        // A refusal shows its reason; the tab asks no more.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::People(Err("denied".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.people_state,
+            CalendarState::Failed(error) if error == "denied"
+        )));
+
+        // The list that comes replaces nothing else and fills the tab.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::People(Ok((crate::demo::contacts(), true))));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.people.len(), crate::demo::contacts().len());
+            assert!(view.people_more && view.people_state == CalendarState::Ready);
+        });
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn a_contact_opens_a_new_message_to_its_address_in_the_mail_tab(cx: &mut TestAppContext) {
+        use super::{CalendarState, Section};
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_people(cx));
+        view.read_with(cx, |view, _| {
+            assert!(!view.people.is_empty(), "the demo has contacts");
+            assert!(view.people_state == CalendarState::Ready);
+        });
+        let address = view.read_with(cx, |view, _| view.people[0].emails[0].clone());
+        cx.update(|window, app| view.update(app, |view, cx| view.write_to(&address, window, cx)));
+        view.read_with(cx, |view, cx| {
+            assert!(view.section == Section::Mail);
+            let compose = view.compose.as_ref().expect("the composer opens");
+            assert_eq!(compose.title, "New message");
+            assert_eq!(compose.to.read(cx).value().as_ref(), address.as_str());
+        });
     }
 
     #[gpui_kit::test]

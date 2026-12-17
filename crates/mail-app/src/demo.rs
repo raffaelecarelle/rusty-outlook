@@ -287,3 +287,46 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
             .then(|| "https://teams.microsoft.com/l/meetup-join/demo".to_owned()),
     }
 }
+
+/// The contacts of the demo mailbox, made up.
+pub fn contacts() -> Vec<graph::Contact> {
+    let person = |name: &str, company: &str, title: &str, phones: &[(&'static str, &str)]| {
+        let slug = name.to_lowercase().replace(' ', ".");
+        graph::Contact {
+            id: format!("demo-{slug}"),
+            name: name.into(),
+            company: company.into(),
+            job_title: title.into(),
+            emails: vec![format!("{slug}@example.test")],
+            phones: phones.iter().map(|(l, n)| (*l, (*n).to_owned())).collect(),
+        }
+    };
+    vec![
+        person(
+            "Ann Example",
+            "Example Ltd",
+            "Head of purchasing",
+            &[("Work", "+39 02 0000 0001"), ("Mobile", "+39 333 000 0001")],
+        ),
+        person(
+            "Bob Sample",
+            "Sample Co",
+            "Account manager",
+            &[("Mobile", "+39 333 000 0002")],
+        ),
+        person("Cy Placeholder", "Placeholder Inc", "", &[]),
+        person(
+            "Dee Demo",
+            "Example Ltd",
+            "Designer",
+            &[("Work", "+39 02 0000 0004")],
+        ),
+        person("Eli Fixture", "", "", &[]),
+        person(
+            "Fay Mockup",
+            "Mockup GmbH",
+            "CTO",
+            &[("Work", "+49 30 000 0006"), ("Home", "+49 170 000 0006")],
+        ),
+    ]
+}
