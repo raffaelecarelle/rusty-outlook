@@ -154,6 +154,7 @@ pub fn spawn(
             let (folder_tx, folder_rx) = watch::channel(None::<String>);
             // Same task, so a long folder sync never holds up a body.
             tokio::join!(
+                remind_loop(&mail),
                 sync_loop(&mail, &store, &status, folder_rx),
                 serve(
                     &mail,
@@ -172,6 +173,25 @@ pub fn spawn(
         });
     });
     wanted
+}
+
+/// Every minute, rings the reminders of the events of the default calendar that start soon.
+// ponytail: only the default calendar and only the next day, polled; no push from the server.
+async fn remind_loop(mail: &OutlookMail) {
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let now = Utc::now();
+        let day = chrono::Duration::days(1);
+        if let Ok(events) = mail
+            .events_in(&graph::CalendarSource::Default, now, now + day)
+            .await
+        {
+            for (title, text) in crate::notify::due_reminders(&events, now, &mut seen) {
+                crate::notify::show(&title, &text);
+            }
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 async fn sync_loop(

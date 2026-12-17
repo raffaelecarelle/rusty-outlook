@@ -9,6 +9,9 @@ use super::*;
 use crate::calendar::{self, Event, FormText, ShowAs};
 use crate::sync::Request;
 
+/// The reminders a new event can have, in minutes before it starts, as the form lists them.
+const REMINDERS: [Option<u32>; 5] = [None, Some(5), Some(15), Some(30), Some(60)];
+
 /// The event being written. It takes the place of the detail panel.
 pub(super) struct EventForm {
     pub(super) title: Entity<InputState>,
@@ -17,6 +20,12 @@ pub(super) struct EventForm {
     pub(super) all_day: bool,
     /// The last day of a whole-day event.
     pub(super) until: Entity<DatePickerState>,
+    /// A new event that comes back: how often, whether it stops on a day, and that day.
+    pub(super) repeat: Option<graph::Every>,
+    pub(super) repeat_ends: bool,
+    pub(super) repeat_until: Entity<DatePickerState>,
+    /// Minutes before the start of the reminder of a new event.
+    pub(super) reminder: Option<u32>,
     pub(super) start: Entity<TimeFieldState>,
     pub(super) end: Entity<TimeFieldState>,
     pub(super) location: Entity<InputState>,
@@ -157,6 +166,8 @@ impl MailView {
         };
         let date = picker(day, cx, window);
         let until = picker(last, cx, window);
+        // A series that stops starts with a day a month on.
+        let repeat_until = picker(day + chrono::Duration::days(30), cx, window);
         let time_field = |time: NaiveTime, cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| {
                 let mut field = TimeFieldState::new(window, cx);
@@ -197,6 +208,10 @@ impl MailView {
             date,
             all_day: edit.as_ref().is_some_and(|(event, _)| event.all_day),
             until,
+            repeat: None,
+            repeat_ends: false,
+            repeat_until,
+            reminder: Some(15),
             start,
             end,
             location,
@@ -214,7 +229,7 @@ impl MailView {
         cx.notify();
     }
 
-    fn form_event(&self, cx: &Context<Self>) -> Result<NewEvent, String> {
+    pub(super) fn form_event(&self, cx: &Context<Self>) -> Result<NewEvent, String> {
         let form = self.event_form.as_ref().ok_or("nothing to save")?;
         let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
         // The pickers hold a date and times; the form turns them into the text the parser reads.
@@ -234,6 +249,13 @@ impl MailView {
             .start()
             .map(|date| date.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
+        let repeat_until = form
+            .repeat_until
+            .read(cx)
+            .date()
+            .start()
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
         let (title, start, end) = (text(&form.title), clock(&form.start), clock(&form.end));
         let (location, attendees) = (text(&form.location), text(&form.attendees));
         let body = form.body.read(cx).value().to_string();
@@ -247,6 +269,9 @@ impl MailView {
             body: &body,
             all_day: form.all_day,
             until: &until,
+            repeat: form.repeat,
+            repeat_until: form.repeat_ends.then_some(repeat_until.as_str()),
+            reminder: form.reminder,
         })
         .map(|mut event| {
             // ponytail: a changed description goes as plain text; a formatted one is flattened.
@@ -318,6 +343,8 @@ impl MailView {
                     show_as: ShowAs::Busy,
                     calendar: index,
                     cancelled: false,
+                    series: None,
+                    reminder: None,
                 });
             }
         }
@@ -553,6 +580,68 @@ impl MailView {
                                 ))
                                 .child(field("To", TimeField::new(&form.end).into_any_element()))
                         })
+                        .when(!editing, |panel| {
+                            panel
+                                .child(field(
+                                    "Repeat",
+                                    self.chip_row(
+                                        "event-repeat",
+                                        &["No", "Daily", "Weekly", "Monthly", "Yearly"],
+                                        match form.repeat {
+                                            None => 0,
+                                            Some(graph::Every::Day) => 1,
+                                            Some(graph::Every::Week) => 2,
+                                            Some(graph::Every::Month) => 3,
+                                            Some(graph::Every::Year) => 4,
+                                        },
+                                        |form, pick| {
+                                            form.repeat = [
+                                                None,
+                                                Some(graph::Every::Day),
+                                                Some(graph::Every::Week),
+                                                Some(graph::Every::Month),
+                                                Some(graph::Every::Year),
+                                            ][pick]
+                                        },
+                                        cx,
+                                    ),
+                                ))
+                                .when(form.repeat.is_some(), |panel| {
+                                    panel
+                                        .child(field(
+                                            "Ends",
+                                            self.chip_row(
+                                                "event-ends",
+                                                &["Never", "On a day"],
+                                                form.repeat_ends as usize,
+                                                |form, pick| form.repeat_ends = pick == 1,
+                                                cx,
+                                            ),
+                                        ))
+                                        .when(form.repeat_ends, |panel| {
+                                            panel.child(field(
+                                                "Until",
+                                                DatePicker::new(&form.repeat_until)
+                                                    .cleanable(false)
+                                                    .appearance(false)
+                                                    .into_any_element(),
+                                            ))
+                                        })
+                                })
+                                .child(field(
+                                    "Reminder",
+                                    self.chip_row(
+                                        "event-reminder",
+                                        &["No", "5 min", "15 min", "30 min", "1 hour"],
+                                        REMINDERS
+                                            .iter()
+                                            .position(|minutes| *minutes == form.reminder)
+                                            .unwrap_or(0),
+                                        |form, pick| form.reminder = REMINDERS[pick],
+                                        cx,
+                                    ),
+                                ))
+                        })
                         .child(field("Where", plain(&form.location)))
                         .child(field("Invite", plain(&form.attendees)))
                         .when(!editing || form.body_editable, |panel| {
@@ -649,6 +738,43 @@ impl MailView {
                     }))
                     .child(if on { "On" } else { "Off" }),
             )
+            .into_any_element()
+    }
+
+    /// A row of chips, one of them picked; a click calls `pick` with the number of the chip.
+    fn chip_row(
+        &self,
+        id: &'static str,
+        labels: &[&'static str],
+        picked: usize,
+        pick: fn(&mut EventForm, usize),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = theme::color(BLUE_FILL);
+        h_flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .py(px(2.))
+            .children(labels.iter().enumerate().map(|(index, label)| {
+                h_flex()
+                    .id((id, index))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .items_center()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(color)
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(index == picked, |chip| chip.bg(color).text_color(white()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = &mut this.event_form {
+                            pick(form, index);
+                            cx.notify();
+                        }
+                    }))
+                    .child(*label)
+            }))
             .into_any_element()
     }
 }

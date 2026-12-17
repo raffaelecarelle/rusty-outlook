@@ -8,6 +8,7 @@ mod calendar;
 mod compose;
 mod demo;
 mod login;
+mod notify;
 mod people;
 mod sync;
 mod view;

@@ -741,6 +741,8 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 body: "Created by the selftest. Safe to delete.".into(),
                 all_day: false,
                 body_changed: false,
+                repeat: None,
+                reminder: None,
             };
             let id = mail.create_event_in(&source, &new).await?;
             println!("created: ok");
@@ -779,6 +781,8 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     body: String::new(),
                     all_day: false,
                     body_changed: false,
+                    repeat: None,
+                    reminder: None,
                 };
                 mail.update_event(&id, &changed, None).await?;
                 // The server may answer a read right after a write with the old copy.

@@ -2357,6 +2357,9 @@ mod tests {
             },
             is_all_day: false,
             is_cancelled: false,
+            series_master_id: None,
+            is_reminder_on: false,
+            reminder_minutes_before_start: None,
             location: None,
             organizer: None,
             show_as: None,
@@ -2450,6 +2453,9 @@ mod tests {
             end: time(hours + 1),
             is_all_day: false,
             is_cancelled: false,
+            series_master_id: None,
+            is_reminder_on: false,
+            reminder_minutes_before_start: None,
             location: None,
             organizer: None,
             show_as: None,
@@ -2558,6 +2564,9 @@ mod tests {
                 end: time(11),
                 is_all_day: false,
                 is_cancelled: false,
+                series_master_id: None,
+                is_reminder_on: false,
+                reminder_minutes_before_start: None,
                 location: None,
                 organizer: None,
                 show_as: None,
@@ -2806,8 +2815,8 @@ mod tests {
         };
         fill(cx);
 
-        // A read-only calendar and a group are refused, with nothing sent.
-        for refused in [2, 3] {
+        // A read-only calendar is refused, with nothing sent.
+        for refused in [2] {
             view.update(cx, |view, cx| {
                 view.event_form.as_mut().unwrap().calendar = refused
             });
@@ -2818,6 +2827,21 @@ mod tests {
             });
             assert_eq!(error.as_deref(), Some("Pick a calendar that takes events"));
         }
+
+        // A group's calendar takes events: the request names the group.
+        view.update(cx, |view, cx| {
+            view.event_form.as_mut().unwrap().calendar = 3
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::CreateEvent(_, source)) => {
+                assert_eq!(source, CalendarSource::Group("g".into()))
+            }
+            _ => panic!("expected a CreateEvent request for the group"),
+        }
+        view.update(cx, |view, _| {
+            view.event_form.as_mut().unwrap().sending = false
+        });
 
         // The team calendar: the request names it, and once created it shows.
         view.update(cx, |view, cx| {
@@ -3138,6 +3162,9 @@ mod tests {
             },
             is_all_day: false,
             is_cancelled: false,
+            series_master_id: None,
+            is_reminder_on: false,
+            reminder_minutes_before_start: None,
             location: None,
             organizer: None,
             show_as: None,
@@ -3265,6 +3292,9 @@ mod tests {
                 end: time(11),
                 is_all_day: false,
                 is_cancelled: false,
+                series_master_id: None,
+                is_reminder_on: false,
+                reminder_minutes_before_start: None,
                 location: None,
                 organizer: None,
                 show_as: None,
@@ -3365,6 +3395,9 @@ mod tests {
             end: time(35),
             is_all_day: all_day,
             is_cancelled: false,
+            series_master_id: None,
+            is_reminder_on: false,
+            reminder_minutes_before_start: None,
             location: None,
             organizer: None,
             show_as: None,
@@ -3536,6 +3569,9 @@ mod tests {
                 end: time(2),
                 is_all_day: true,
                 is_cancelled: false,
+                series_master_id: None,
+                is_reminder_on: false,
+                reminder_minutes_before_start: None,
                 location: None,
                 organizer: None,
                 show_as: None,
@@ -3668,6 +3704,9 @@ mod tests {
                 end: time(11 * 60 + 30),
                 is_all_day: false,
                 is_cancelled: false,
+                series_master_id: None,
+                is_reminder_on: false,
+                reminder_minutes_before_start: None,
                 location: None,
                 organizer: None,
                 show_as: None,
@@ -3804,6 +3843,112 @@ mod tests {
             }
             _ => panic!("expected an UpdateEvent request"),
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_event_can_repeat_and_ring_and_a_series_is_deleted_by_its_master(
+        cx: &mut TestAppContext,
+    ) {
+        use graph::Every;
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        // The form defaults: no series and a reminder 15 minutes before.
+        cx.update(|window, app| view.update(app, |view, cx| view.open_event_form(window, cx)));
+        view.read_with(cx, |view, _| {
+            let form = view.event_form.as_ref().unwrap();
+            assert!(form.repeat.is_none() && !form.repeat_ends);
+            assert_eq!(form.reminder, Some(15));
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let form = view.event_form.as_mut().unwrap();
+                form.title
+                    .update(cx, |input, cx| input.set_value("Standing", window, cx));
+                form.repeat = Some(Every::Week);
+                form.repeat_ends = true;
+                form.reminder = None;
+                form.set_when(
+                    chrono::NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+                    window,
+                    cx,
+                );
+                form.repeat_until.update(cx, |picker, cx| {
+                    picker.set_date(
+                        chrono::NaiveDate::from_ymd_opt(2027, 2, 12).unwrap(),
+                        window,
+                        cx,
+                    )
+                });
+            })
+        });
+        let event = view.update(cx, |view, cx| view.form_event(cx)).unwrap();
+        let repeat = event.repeat.unwrap();
+        assert_eq!(repeat.every, Every::Week);
+        assert_eq!(repeat.until, chrono::NaiveDate::from_ymd_opt(2027, 2, 12));
+        assert_eq!(event.reminder, None);
+        // A series that stops before it starts is refused.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.event_form
+                    .as_ref()
+                    .unwrap()
+                    .repeat_until
+                    .update(cx, |picker, cx| {
+                        picker.set_date(
+                            chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+                            window,
+                            cx,
+                        )
+                    });
+            })
+        });
+        let refused = view.update(cx, |view, cx| view.form_event(cx));
+        assert_eq!(
+            refused.unwrap_err(),
+            "The series must not stop before it starts"
+        );
+
+        // Deleting an occurrence of the demo stand-up: one asks, then chooses this one or the series.
+        view.update(cx, |view, cx| view.event_form = None);
+        let count = |view: &MailView| {
+            view.events
+                .iter()
+                .filter(|event| event.series.is_some())
+                .count()
+        };
+        let (before, index) = view.read_with(cx, |view, _| {
+            (
+                count(view),
+                view.events
+                    .iter()
+                    .position(|event| event.series.is_some())
+                    .unwrap(),
+            )
+        });
+        assert!(before >= 2);
+        view.update(cx, |view, cx| view.select_event(index, cx));
+        // The series button works only after the first click.
+        view.update(cx, |view, cx| view.delete_series(cx));
+        assert_eq!(view.read_with(cx, |view, _| count(view)), before);
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        view.update(cx, |view, cx| view.delete_series(cx));
+        assert_eq!(view.read_with(cx, |view, _| count(view)), 0);
     }
 
     #[gpui_kit::test]

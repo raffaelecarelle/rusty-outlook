@@ -332,7 +332,9 @@ impl MailView {
                     if self
                         .selected_event
                         .and_then(|index| self.events.get(index))
-                        .is_some_and(|event| event.id == id) =>
+                        .is_some_and(|event| {
+                            event.id == id || event.series.as_deref() == Some(id.as_str())
+                        }) =>
                 {
                     match result {
                         // The week is read again without it.
@@ -404,6 +406,17 @@ impl MailView {
 
     /// The first click on Delete asks to confirm; the second deletes the event on show.
     pub(super) fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        self.delete_event(false, cx);
+    }
+
+    /// After the first click, deletes the whole series the event on show belongs to.
+    pub(super) fn delete_series(&mut self, cx: &mut Context<Self>) {
+        if self.delete_state == DeleteState::Confirm {
+            self.delete_event(true, cx);
+        }
+    }
+
+    fn delete_event(&mut self, series: bool, cx: &mut Context<Self>) {
         let Some(event) = self
             .selected_event
             .and_then(|index| self.events.get(index))
@@ -420,15 +433,26 @@ impl MailView {
             }
             DeleteState::Confirm => {}
         }
+        // The series goes by the id of its master, the one occurrence by its own.
+        let target = match (series, &event.series) {
+            (true, Some(master)) => master.clone(),
+            _ => event.id.clone(),
+        };
         match &self.wanted {
             Some(wanted) => {
-                if wanted.send(Request::DeleteEvent(event.id)).is_ok() {
+                if wanted.send(Request::DeleteEvent(target)).is_ok() {
                     self.delete_state = DeleteState::Sending;
                 }
             }
             // Demo mode has no server: the event just leaves the week.
             None => {
-                self.events.retain(|other| other.id != event.id);
+                self.events.retain(|other| {
+                    if series && event.series.is_some() {
+                        other.series != event.series
+                    } else {
+                        other.id != event.id
+                    }
+                });
                 self.selected_event = None;
                 self.delete_state = DeleteState::Idle;
             }
@@ -968,7 +992,16 @@ impl MailView {
             .when(!event.location.is_empty(), |content| {
                 content.child(row("Where", event.location.clone()))
             })
-            .child(row("Show as", show_as.to_owned()));
+            .child(row("Show as", show_as.to_owned()))
+            .when(event.series.is_some(), |content| {
+                content.child(row("Repeats", "Part of a series".to_owned()))
+            })
+            .when(event.reminder.is_some(), |content| {
+                content.child(row(
+                    "Reminder",
+                    format!("{} min before", event.reminder.unwrap_or_default()),
+                ))
+            });
         match &self.event_detail {
             DetailState::Loading => {
                 content = content.child(
@@ -1113,6 +1146,7 @@ impl MailView {
                     let confirm = self.delete_state == DeleteState::Confirm;
                     let sending = self.delete_state == DeleteState::Sending;
                     let red = theme::color(0xd13438);
+                    let in_series = event.series.is_some();
                     // Only an event of the owner's, at set times, can be changed from here.
                     let can_edit = !detail.can_respond && !event.cancelled;
                     let edit = h_flex()
@@ -1150,12 +1184,32 @@ impl MailView {
                                 .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
                                 .child(if sending {
                                     "Deleting…"
+                                } else if confirm && in_series {
+                                    "Yes, this one"
                                 } else if confirm {
                                     "Yes, delete"
                                 } else {
                                     "Delete"
                                 }),
                         );
+                    if confirm && in_series {
+                        controls = controls.child(
+                            h_flex()
+                                .id("event-delete-series")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(red)
+                                .bg(red)
+                                .text_color(white())
+                                .text_size(px(13.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_series(cx)))
+                                .child("The whole series"),
+                        );
+                    }
                     if confirm {
                         controls = controls.child(
                             h_flex()

@@ -118,6 +118,11 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
         calendar: 0,
         // The organizer called the vendor off: it shows struck through.
         cancelled: title == "Vendor call",
+        // The stand-up comes back every week.
+        series: title
+            .starts_with("Team stand-up")
+            .then(|| "demo-series-standup".into()),
+        reminder: Some(15),
     };
     vec![
         timed(
@@ -194,6 +199,8 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
             show_as: ShowAs::Oof,
             calendar: 0,
             cancelled: false,
+            series: None,
+            reminder: None,
         },
     ]
 }
@@ -252,6 +259,8 @@ pub fn events_of(monday: chrono::NaiveDate, calendar: usize) -> Vec<crate::calen
         show_as: ShowAs::Busy,
         calendar,
         cancelled: false,
+        series: None,
+        reminder: None,
     }]
 }
 

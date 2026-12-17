@@ -30,6 +30,10 @@ pub struct Event {
     pub calendar: usize,
     /// The organizer cancelled it: it shows struck through and takes no answer.
     pub cancelled: bool,
+    /// An occurrence of a recurring event: the id of the series.
+    pub series: Option<String>,
+    /// Minutes before the start at which a reminder rings; `None` without one.
+    pub reminder: Option<i64>,
 }
 
 impl Event {
@@ -63,6 +67,11 @@ impl Event {
             },
             calendar: event.calendar,
             cancelled: event.is_cancelled,
+            series: event.series_master_id.clone(),
+            reminder: event
+                .is_reminder_on
+                .then_some(event.reminder_minutes_before_start)
+                .flatten(),
         })
     }
 }
@@ -158,8 +167,9 @@ pub fn entries(catalog: &CalendarCatalog) -> Vec<Entry> {
             section: Kind::Organization,
             source: CalendarSource::Group(group.id.clone()),
             checked: false,
-            // ponytail: no events are created in a group's calendar (the REST path is untried).
-            can_edit: false,
+            // ponytail: the REST path of a group's calendar (`/groups/{id}/calendar/events`) is a
+            // guess that no test account could confirm: if the server refuses, the form says so.
+            can_edit: true,
         });
     }
     // A mailbox without a default calendar in the answer still shows its first calendar.
@@ -332,6 +342,11 @@ pub struct FormText<'a> {
     /// A whole-day event: only the dates count, `date` to `until` (as typed, inclusive).
     pub all_day: bool,
     pub until: &'a str,
+    /// A new event that comes back, and the day it stops on (as typed; `None` for no end).
+    pub repeat: Option<graph::Every>,
+    pub repeat_until: Option<&'a str>,
+    /// Minutes before the start of the reminder; `None` for none.
+    pub reminder: Option<u32>,
 }
 
 pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
@@ -373,6 +388,23 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         }
         (start, end)
     };
+    let repeat = match form.repeat {
+        Some(every) => {
+            let until = match form.repeat_until {
+                Some(text) => {
+                    let until = NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d")
+                        .map_err(|_| "The day the series stops must look like 2026-12-18")?;
+                    if until < date {
+                        return Err("The series must not stop before it starts".into());
+                    }
+                    Some(until)
+                }
+                None => None,
+            };
+            Some(graph::Repeat { every, until })
+        }
+        None => None,
+    };
     Ok(NewEvent {
         subject: title.to_owned(),
         start,
@@ -382,6 +414,8 @@ pub fn new_event(form: &FormText) -> Result<NewEvent, String> {
         body: form.body.trim().to_owned(),
         all_day: form.all_day,
         body_changed: false,
+        repeat,
+        reminder: form.reminder,
     })
 }
 
@@ -566,6 +600,8 @@ mod tests {
             show_as: ShowAs::Busy,
             calendar: 0,
             cancelled: false,
+            series: None,
+            reminder: None,
         }
     }
 
@@ -745,6 +781,9 @@ mod tests {
             body: "Agenda\n",
             all_day: false,
             until: "",
+            repeat: None,
+            repeat_until: None,
+            reminder: None,
         }
     }
 

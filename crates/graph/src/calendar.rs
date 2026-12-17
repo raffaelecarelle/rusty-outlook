@@ -12,7 +12,7 @@ use crate::mail::{API, CALENDAR_SCOPE, MailAddress, MailBody, MailRecipient, Out
 /// Pages followed for one range of days; a week holds far fewer events than `PAGE * PAGES`.
 const PAGES: usize = 5;
 const PAGE: usize = 100;
-const FIELDS: &str = "Id,Subject,Start,End,IsAllDay,IsCancelled,Location,Organizer,ShowAs";
+const FIELDS: &str = "Id,Subject,Start,End,IsAllDay,IsCancelled,Location,Organizer,ShowAs,SeriesMasterId,IsReminderOn,ReminderMinutesBeforeStart";
 /// Times come back in UTC whatever zone each event was made in.
 const PREFER_UTC: &str = "outlook.timezone=\"UTC\"";
 
@@ -60,6 +60,14 @@ pub struct CalendarEvent {
     /// `Free`, `Tentative`, `Busy`, `Oof` or `WorkingElsewhere`.
     #[serde(default)]
     pub show_as: Option<String>,
+    /// For an occurrence of a recurring event: the id of the series.
+    #[serde(default)]
+    pub series_master_id: Option<String>,
+    #[serde(default)]
+    pub is_reminder_on: bool,
+    /// How long before the start the reminder rings.
+    #[serde(default)]
+    pub reminder_minutes_before_start: Option<i64>,
     /// Which calendar of the caller's list the event came from; set by whoever reads it.
     #[serde(skip)]
     pub calendar: usize,
@@ -129,6 +137,64 @@ pub struct NewEvent {
     /// For an update: `body` replaces the description. Off, the description is left alone (the text
     /// on show is flattened, so sending it back would lose the formatting).
     pub body_changed: bool,
+    /// A new event that repeats.
+    pub repeat: Option<Repeat>,
+    /// A new event with a reminder this many minutes before it starts; `None` for no reminder.
+    pub reminder: Option<u32>,
+}
+
+/// How often a new event comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Every {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+/// A series: `every` day, week, month or year from the day of the event, up to `until` (included)
+/// or without an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeat {
+    pub every: Every,
+    pub until: Option<chrono::NaiveDate>,
+}
+
+/// The `Recurrence` of a new event that repeats, from the local day it starts on.
+// ponytail: every 1 day/week/month/year on the day of the event; no "every other week" or "first
+// Monday of the month" (the REST pattern has them).
+fn recurrence_json(event: &NewEvent, repeat: &Repeat) -> serde_json::Value {
+    use chrono::Datelike;
+    let first = event.start.with_timezone(&chrono::Local).date_naive();
+    let weekday = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ][first.weekday().num_days_from_monday() as usize];
+    let pattern = match repeat.every {
+        Every::Day => json!({ "Type": "Daily", "Interval": 1 }),
+        Every::Week => json!({
+            "Type": "Weekly", "Interval": 1, "DaysOfWeek": [weekday], "FirstDayOfWeek": "Monday"
+        }),
+        Every::Month => json!({
+            "Type": "AbsoluteMonthly", "Interval": 1, "DayOfMonth": first.day()
+        }),
+        Every::Year => json!({
+            "Type": "AbsoluteYearly", "Interval": 1, "DayOfMonth": first.day(),
+            "Month": first.month()
+        }),
+    };
+    let range = match repeat.until {
+        Some(until) => json!({
+            "Type": "EndDate", "StartDate": first.to_string(), "EndDate": until.to_string()
+        }),
+        None => json!({ "Type": "NoEnd", "StartDate": first.to_string() }),
+    };
+    json!({ "Pattern": pattern, "Range": range })
 }
 
 fn utc_text(time: DateTime<Utc>) -> serde_json::Value {
@@ -154,6 +220,14 @@ fn local_zone() -> String {
 /// `Start` and `End` of an event. A whole-day one is the local dates at midnight in the machine's
 /// zone, the form the server wants; any other is the instants in UTC.
 fn when_json(event: &NewEvent, zone: &str) -> (serde_json::Value, serde_json::Value) {
+    // A series needs its start in a named zone, or its first day would be the UTC one.
+    if event.repeat.is_some() && !event.all_day {
+        let wall = |time: DateTime<Utc>| {
+            let local = time.with_timezone(&chrono::Local).naive_local();
+            json!({ "DateTime": local.format("%Y-%m-%dT%H:%M:%S").to_string(), "TimeZone": zone })
+        };
+        return (wall(event.start), wall(event.end));
+    }
     if event.all_day {
         let day = |time: DateTime<Utc>| {
             let date = time.with_timezone(&chrono::Local).date_naive();
@@ -174,6 +248,16 @@ pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
     });
     if event.all_day {
         body["IsAllDay"] = json!(true);
+    }
+    if let Some(repeat) = &event.repeat {
+        body["Recurrence"] = recurrence_json(event, repeat);
+    }
+    match event.reminder {
+        Some(minutes) => {
+            body["IsReminderOn"] = json!(true);
+            body["ReminderMinutesBeforeStart"] = json!(minutes);
+        }
+        None => body["IsReminderOn"] = json!(false),
     }
     if !event.location.is_empty() {
         body["Location"] = json!({ "DisplayName": event.location });
@@ -604,6 +688,83 @@ mod tests {
     }
 
     #[test]
+    fn a_series_has_a_pattern_a_range_and_its_start_in_a_named_zone() {
+        use chrono::{Local, NaiveDate, TimeZone};
+
+        // Friday 18 December 2026 at 09:00, local.
+        let at = |hour| {
+            Local
+                .with_ymd_and_hms(2026, 12, 18, hour, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let mut event = NewEvent {
+            subject: "Weekly".into(),
+            start: at(9),
+            end: at(10),
+            location: String::new(),
+            attendees: Vec::new(),
+            body: String::new(),
+            all_day: false,
+            body_changed: false,
+            repeat: Some(Repeat {
+                every: Every::Week,
+                until: None,
+            }),
+            reminder: Some(15),
+        };
+        let body = new_event_body(&event);
+        assert_eq!(
+            body["Recurrence"],
+            json!({
+                "Pattern": {"Type": "Weekly", "Interval": 1, "DaysOfWeek": ["Friday"],
+                            "FirstDayOfWeek": "Monday"},
+                "Range": {"Type": "NoEnd", "StartDate": "2026-12-18"},
+            })
+        );
+        // The times are the local wall clock, with the zone of the machine.
+        assert_eq!(body["Start"]["DateTime"], json!("2026-12-18T09:00:00"));
+        assert_eq!(body["IsReminderOn"], json!(true));
+        assert_eq!(body["ReminderMinutesBeforeStart"], json!(15));
+
+        let until = NaiveDate::from_ymd_opt(2027, 3, 1);
+        event.repeat = Some(Repeat {
+            every: Every::Month,
+            until,
+        });
+        assert_eq!(
+            new_event_body(&event)["Recurrence"],
+            json!({
+                "Pattern": {"Type": "AbsoluteMonthly", "Interval": 1, "DayOfMonth": 18},
+                "Range": {"Type": "EndDate", "StartDate": "2026-12-18", "EndDate": "2027-03-01"},
+            })
+        );
+        event.repeat = Some(Repeat {
+            every: Every::Year,
+            until: None,
+        });
+        assert_eq!(
+            new_event_body(&event)["Recurrence"]["Pattern"],
+            json!({"Type": "AbsoluteYearly", "Interval": 1, "DayOfMonth": 18, "Month": 12})
+        );
+        event.repeat = Some(Repeat {
+            every: Every::Day,
+            until: None,
+        });
+        assert_eq!(
+            new_event_body(&event)["Recurrence"]["Pattern"],
+            json!({"Type": "Daily", "Interval": 1})
+        );
+        // No series, no reminder: neither is asked for, and the reminder is turned off.
+        event.repeat = None;
+        event.reminder = None;
+        let plain = new_event_body(&event);
+        assert!(plain.get("Recurrence").is_none());
+        assert_eq!(plain["IsReminderOn"], json!(false));
+        assert_eq!(plain["Start"]["TimeZone"], json!("UTC"));
+    }
+
+    #[test]
     fn moving_sends_only_the_times_and_the_description_only_when_it_changed() {
         let start = Utc.with_ymd_and_hms(2026, 12, 18, 9, 0, 0).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
@@ -623,6 +784,8 @@ mod tests {
             body: "Agenda".into(),
             all_day: false,
             body_changed: false,
+            repeat: None,
+            reminder: None,
         };
         assert!(update_event_body(&event, None).get("Body").is_none());
         event.body_changed = true;
@@ -651,6 +814,8 @@ mod tests {
             body: String::new(),
             all_day: true,
             body_changed: false,
+            repeat: None,
+            reminder: None,
         };
         let (start, end) = when_json(&event, "Europe/Rome");
         assert_eq!(
@@ -782,11 +947,14 @@ mod tests {
             body: String::new(),
             all_day: false,
             body_changed: false,
+            repeat: None,
+            reminder: None,
         };
         assert_eq!(
             new_event_body(&event),
             json!({
                 "Subject": "Plan",
+                "IsReminderOn": false,
                 "Start": {"DateTime": "2026-12-18T09:00:00", "TimeZone": "UTC"},
                 "End": {"DateTime": "2026-12-18T09:30:00", "TimeZone": "UTC"},
             })
@@ -830,6 +998,8 @@ mod tests {
             body: "kept out".into(),
             all_day: false,
             body_changed: false,
+            repeat: None,
+            reminder: None,
         };
         assert_eq!(
             update_event_body(&update, None),
