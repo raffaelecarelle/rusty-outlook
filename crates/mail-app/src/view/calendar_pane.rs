@@ -40,6 +40,17 @@ pub enum DetailState {
     Failed(String),
 }
 
+/// How many days the calendar shows at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarView {
+    Day,
+    Week,
+    Month,
+}
+
+/// Events shown in a day of the month grid before "+N more".
+const MONTH_CHIPS: usize = 3;
+
 /// An event being dragged over the day columns (index into `events`).
 #[derive(Clone)]
 pub struct DraggedEvent {
@@ -193,6 +204,46 @@ impl MailView {
         cx.notify();
     }
 
+    /// The days from `week` that the events are read for: seven, or six weeks for the month grid.
+    fn days_loaded(&self) -> i64 {
+        match self.calendar_view {
+            CalendarView::Month => calendar::MONTH_WEEKS * 7,
+            _ => 7,
+        }
+    }
+
+    /// The day of the week on show that the day view shows (0 is Monday).
+    pub(super) fn day_index(&self) -> usize {
+        (self.focus - self.week).num_days().clamp(0, 6) as usize
+    }
+
+    /// Shows the calendar as `view` around `focus`, and reads what that needs.
+    pub(super) fn show_view(
+        &mut self,
+        view: CalendarView,
+        focus: NaiveDate,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_view = view;
+        self.focus = focus;
+        let first = match view {
+            CalendarView::Month => calendar::month_grid_start(focus),
+            _ => calendar::monday_of(focus),
+        };
+        self.show_week(first, cx);
+    }
+
+    /// One step back or forward: a day, a week or a month.
+    pub(super) fn step_view(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let sign = if forward { 1 } else { -1 };
+        let focus = match self.calendar_view {
+            CalendarView::Day => self.focus + Duration::days(sign),
+            CalendarView::Week => self.focus + Duration::days(7 * sign),
+            CalendarView::Month => calendar::add_months(self.focus, sign as i32),
+        };
+        self.show_view(self.calendar_view, focus, cx);
+    }
+
     /// Asks for the events of the week on show (or fills it, in demo mode).
     pub(super) fn load_week(&mut self) {
         self.events.clear();
@@ -202,7 +253,7 @@ impl MailView {
             // Nothing is shown: nothing to read.
             Some(_) if sources.is_empty() => self.calendar_state = CalendarState::Ready,
             Some(wanted) => {
-                let (from, to) = calendar::range(self.week);
+                let (from, to) = calendar::range_days(self.week, self.days_loaded());
                 if wanted.send(Request::Events(from, to, sources)).is_ok() {
                     self.calendar_state = CalendarState::Loading;
                 }
@@ -210,11 +261,14 @@ impl MailView {
             // Demo mode has no server: the week gets synthetic events.
             None => {
                 for (index, _) in sources {
-                    self.events.extend(if index == 0 {
-                        crate::demo::events(self.week)
-                    } else {
-                        crate::demo::events_of(self.week, index)
-                    });
+                    for week in 0..self.days_loaded() / 7 {
+                        let monday = self.week + Duration::days(week * 7);
+                        self.events.extend(if index == 0 {
+                            crate::demo::events(monday)
+                        } else {
+                            crate::demo::events_of(monday, index)
+                        });
+                    }
                 }
                 self.calendar_state = CalendarState::Ready;
             }
@@ -243,7 +297,7 @@ impl MailView {
                 }
                 None => self.calendars = calendar::entries(&crate::demo::catalog()),
             }
-            self.show_week(calendar::monday_of(Local::now().date_naive()), cx);
+            self.show_view(self.calendar_view, Local::now().date_naive(), cx);
         }
         cx.notify();
     }
@@ -479,10 +533,117 @@ impl MailView {
         cx.notify();
     }
 
+    /// The month: six rows of seven days, each with its first events and "+N more"; a click on a
+    /// day opens it as a day.
+    fn month_grid(&self, today: NaiveDate, cx: &mut Context<Self>) -> AnyElement {
+        let month = self.focus.month();
+        let heads = h_flex().flex_none().h(px(32.)).children((0..7).map(|col| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(theme::text_muted())
+                .child(
+                    (self.week + Duration::days(col))
+                        .format("%a")
+                        .to_string()
+                        .to_uppercase(),
+                )
+        }));
+        let rows = (0..calendar::MONTH_WEEKS).map(|row| {
+            // h_flex centres its children; the days fill the row.
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .children((0..7).map(|col| {
+                    let date = self.week + Duration::days(row * 7 + col);
+                    let on = calendar::on_day(&self.events, date);
+                    let more = on.len().saturating_sub(MONTH_CHIPS);
+                    v_flex()
+                        .id(format!("month-{date}"))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_l_1()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .p(px(3.))
+                        .gap(px(2.))
+                        .cursor_pointer()
+                        .hover(|cell| cell.bg(theme::row_hover()))
+                        .when(date.month() != month, |cell| cell.opacity(0.5))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_view(CalendarView::Day, date, cx)
+                        }))
+                        .child(
+                            div()
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_size(px(12.))
+                                .when(date == today, |number| {
+                                    number.bg(theme::color(BLUE_FILL)).text_color(white())
+                                })
+                                .child(date.format("%-d").to_string()),
+                        )
+                        .children(on.iter().take(MONTH_CHIPS).map(|&index| {
+                            let event = &self.events[index];
+                            let (fill, edge) = event_colors(event.show_as);
+                            let edge = self.calendar_edge(event, edge);
+                            div()
+                                .id(format!("month-event-{date}-{index}"))
+                                .px(px(5.))
+                                .rounded(px(3.))
+                                .border_l_2()
+                                .border_color(theme::color(edge))
+                                .bg(theme::color(fill))
+                                .truncate()
+                                .text_size(px(11.))
+                                .when(event.cancelled, |title| {
+                                    title.line_through().text_color(theme::text_muted())
+                                })
+                                // A click on an event opens it, not the day.
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.select_event(index, cx)
+                                }))
+                                .child(event.title.clone())
+                        }))
+                        .when(more > 0, |cell| {
+                            cell.child(
+                                div()
+                                    .px(px(5.))
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_muted())
+                                    .child(format!("+{more} more")),
+                            )
+                        })
+                }))
+        });
+        v_flex()
+            .size_full()
+            .child(heads)
+            .children(rows)
+            .into_any_element()
+    }
+
     pub(super) fn calendar_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let today = Local::now().date_naive();
         let now = Local::now().naive_local();
         let monday = self.week;
+        // The day view shows one column; the week view all seven.
+        let visible: Vec<usize> = match self.calendar_view {
+            CalendarView::Day => vec![self.day_index()],
+            _ => (0..7).collect(),
+        };
+        let columns_shown = visible.len() as f32;
         let button = |id: &'static str| {
             h_flex()
                 .id(id)
@@ -541,23 +702,19 @@ impl MailView {
             .child(
                 button("cal-today")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_week(calendar::monday_of(Local::now().date_naive()), cx)
+                        this.show_view(this.calendar_view, Local::now().date_naive(), cx)
                     }))
                     .child(ic(IconName::Calendar, 16., theme::text_soft()))
                     .child("Today"),
             )
             .child(
                 button("cal-prev")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_week(this.week - Duration::days(7), cx)
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_view(false, cx)))
                     .child(ic(IconName::ChevronLeft, 16., theme::text_soft())),
             )
             .child(
                 button("cal-next")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_week(this.week + Duration::days(7), cx)
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.step_view(true, cx)))
                     .child(ic(IconName::ChevronRight, 16., theme::text_soft())),
             )
             .child(
@@ -565,7 +722,11 @@ impl MailView {
                     .ml(px(8.))
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(week_label(monday)),
+                    .child(match self.calendar_view {
+                        CalendarView::Day => self.focus.format("%a %-d %b %Y").to_string(),
+                        CalendarView::Week => week_label(monday),
+                        CalendarView::Month => self.focus.format("%B %Y").to_string(),
+                    }),
             )
             .child(
                 div()
@@ -575,14 +736,33 @@ impl MailView {
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
                     .child(status),
+            )
+            .child(div().flex_1())
+            .children(
+                [
+                    ("cal-day", "Day", CalendarView::Day),
+                    ("cal-week", "Week", CalendarView::Week),
+                    ("cal-month", "Month", CalendarView::Month),
+                ]
+                .map(|(id, label, view)| {
+                    button(id)
+                        .when(self.calendar_view == view, |chip| {
+                            chip.bg(theme::row_hover())
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.show_view(view, this.focus, cx)),
+                        )
+                        .child(label)
+                }),
             );
 
         let day_heads = h_flex()
             .flex_none()
             .h(px(52.))
             .child(div().w(px(GUTTER)).flex_none())
-            .children((0..7).map(|day| {
-                let date = monday + Duration::days(day);
+            .children(visible.iter().map(|&day| {
+                let date = monday + Duration::days(day as i64);
                 let is_today = date == today;
                 v_flex()
                     .flex_1()
@@ -619,7 +799,20 @@ impl MailView {
             }));
 
         // All-day events: one row each, over the days they cover.
-        let spans = calendar::spans(&self.events, monday);
+        let spans: Vec<calendar::Span> = calendar::spans(&self.events, monday)
+            .into_iter()
+            .filter_map(|span| match self.calendar_view {
+                CalendarView::Day => {
+                    let day = self.day_index();
+                    (span.first <= day && day <= span.last).then_some(calendar::Span {
+                        first: 0,
+                        last: 0,
+                        ..span
+                    })
+                }
+                _ => Some(span),
+            })
+            .collect();
         // ponytail: more than five all-day rows scroll inside their own area.
         // 24 px a row and a little room under the last; none when there are no all-day events.
         let all_day_height = if spans.is_empty() {
@@ -648,8 +841,10 @@ impl MailView {
                                 .absolute()
                                 .top(px(0.))
                                 .bottom(px(0.))
-                                .left(relative(span.first as f32 / 7.))
-                                .w(relative((span.last - span.first + 1) as f32 / 7.))
+                                .left(relative(span.first as f32 / columns_shown))
+                                .w(relative(
+                                    (span.last - span.first + 1) as f32 / columns_shown,
+                                ))
                                 .px(px(2.))
                                 .child(
                                     div()
@@ -699,7 +894,7 @@ impl MailView {
                         .text_color(theme::text_muted())
                         .child(hour_label(hour))
                 }));
-        let columns = (0..7usize).map(|day| {
+        let columns = visible.iter().copied().map(|day| {
             let date = monday + Duration::days(day as i64);
             let now_line = (date == today)
                 .then(|| {
@@ -837,27 +1032,33 @@ impl MailView {
         });
         let body = h_flex().child(gutter).children(columns);
 
-        let main = v_flex().flex_1().min_w_0().h_full().child(toolbar).child(
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .mr(px(8.))
-                .mb(px(8.))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(theme::surface())
-                .child(day_heads)
-                .child(all_day)
-                .child(
-                    div()
-                        .id("calendar-grid")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .track_scroll(&self.grid_scroll)
-                        .child(body),
-                ),
-        );
+        let surface = v_flex()
+            .flex_1()
+            .min_h_0()
+            .mr(px(8.))
+            .mb(px(8.))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(theme::surface());
+        let surface = if self.calendar_view == CalendarView::Month {
+            surface.child(self.month_grid(today, cx))
+        } else {
+            surface.child(day_heads).child(all_day).child(
+                div()
+                    .id("calendar-grid")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .track_scroll(&self.grid_scroll)
+                    .child(body),
+            )
+        };
+        let main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(toolbar)
+            .child(surface);
         let panel = self.event_form_panel(cx).or_else(|| {
             self.selected_event
                 .and_then(|index| self.events.get(index))

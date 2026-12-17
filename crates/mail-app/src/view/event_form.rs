@@ -105,7 +105,9 @@ impl MailView {
     ) {
         let now = Local::now().naive_local();
         // The week on screen: today when it holds today, else its Monday.
-        let day = if calendar::monday_of(now.date()) == self.week {
+        let day = if self.calendar_view == CalendarView::Day {
+            self.focus
+        } else if calendar::monday_of(now.date()) == self.week {
             now.date()
         } else {
             self.week

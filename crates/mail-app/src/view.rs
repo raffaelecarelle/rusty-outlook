@@ -24,7 +24,7 @@ use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
 use crate::{attachment, calendar, compose};
-use calendar_pane::{CalendarState, DeleteState, DetailState, RespondState};
+use calendar_pane::{CalendarState, CalendarView, DeleteState, DetailState, RespondState};
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -145,6 +145,9 @@ pub struct MailView {
     _people_search: Subscription,
     /// The Monday of the week the calendar shows, its events and what the server said.
     week: chrono::NaiveDate,
+    /// How the calendar shows its days, and the day it is on (the month, the week, or the day).
+    calendar_view: calendar_pane::CalendarView,
+    focus: chrono::NaiveDate,
     events: Vec<crate::calendar::Event>,
     calendar_state: CalendarState,
     calendar_slot: Calendar,
@@ -227,6 +230,8 @@ impl MailView {
             selected_person: None,
             _people_search: people_subscription,
             week: crate::calendar::monday_of(Local::now().date_naive()),
+            calendar_view: calendar_pane::CalendarView::Week,
+            focus: Local::now().date_naive(),
             events: Vec::new(),
             calendar_state: CalendarState::Idle,
             calendar_slot: Arc::new(Mutex::new(Vec::new())),
@@ -3949,6 +3954,80 @@ mod tests {
         view.update(cx, |view, cx| view.delete_selected(cx));
         view.update(cx, |view, cx| view.delete_series(cx));
         assert_eq!(view.read_with(cx, |view, _| count(view)), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_calendar_shows_a_day_a_week_or_a_month_and_reads_what_each_needs(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::{Datelike, Duration, NaiveDate};
+
+        use super::CalendarView;
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        while requests.try_recv().is_ok() {}
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+
+        // A month reads six weeks from the Monday of its first day.
+        view.update(cx, |view, cx| view.show_view(CalendarView::Month, day, cx));
+        let first = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert_eq!(view.read_with(cx, |view, _| view.week), first);
+        match requests.try_recv() {
+            Ok(Request::Events(from, to, _)) => {
+                assert_eq!((to - from).num_days(), 42);
+                assert_eq!(from, crate::calendar::range(first).0);
+            }
+            _ => panic!("expected the month to be read"),
+        }
+        // Next month: the grid of January starts on Monday 28 December.
+        view.update(cx, |view, cx| view.step_view(true, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.week),
+            NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()
+        );
+        while requests.try_recv().is_ok() {}
+
+        // A day reads its week and steps by a day, into the next week at Sunday.
+        view.update(cx, |view, cx| view.show_view(CalendarView::Day, day, cx));
+        match requests.try_recv() {
+            Ok(Request::Events(from, to, _)) => assert_eq!((to - from).num_days(), 7),
+            _ => panic!("expected the week to be read"),
+        }
+        assert_eq!(view.read_with(cx, |view, _| view.day_index()), 3);
+        view.update(cx, |view, cx| view.step_view(true, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.focus),
+            day + Duration::days(1)
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.week.weekday().number_from_monday()),
+            1
+        );
+        // The form opens on the day on show.
+        cx.update(|window, app| view.update(app, |view, cx| view.open_event_form(window, cx)));
+        view.read_with(cx, |view, cx| {
+            let form = view.event_form.as_ref().unwrap();
+            assert_eq!(
+                form.date.read(cx).date().start(),
+                Some(day + Duration::days(1))
+            );
+        });
     }
 
     #[gpui_kit::test]

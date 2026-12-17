@@ -458,6 +458,11 @@ pub fn monday_of(date: NaiveDate) -> NaiveDate {
 
 /// The week from `monday` 00:00 to the next Monday 00:00, local time, as instants.
 pub fn range(monday: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    range_days(monday, 7)
+}
+
+/// `days` days from `first` 00:00, local time, as instants.
+pub fn range_days(first: NaiveDate, days: i64) -> (DateTime<Utc>, DateTime<Utc>) {
     let at = |date: NaiveDate| {
         let midnight = date.and_hms_opt(0, 0, 0).unwrap_or_default();
         // A midnight that a clock change skips starts at the next valid time.
@@ -471,7 +476,44 @@ pub fn range(monday: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
             })
             .map_or_else(|| midnight.and_utc(), |time| time.with_timezone(&Utc))
     };
-    (at(monday), at(monday + Duration::days(7)))
+    (at(first), at(first + Duration::days(days)))
+}
+
+/// The weeks a month view shows: six, so every month fits.
+pub const MONTH_WEEKS: i64 = 6;
+
+/// The Monday the month of `day` starts its grid on.
+pub fn month_grid_start(day: NaiveDate) -> NaiveDate {
+    monday_of(day.with_day(1).unwrap_or(day))
+}
+
+/// `day` moved by whole months, to the same day of the month or the last of a shorter one.
+pub fn add_months(day: NaiveDate, months: i32) -> NaiveDate {
+    let step = chrono::Months::new(months.unsigned_abs());
+    let moved = if months >= 0 {
+        day.checked_add_months(step)
+    } else {
+        day.checked_sub_months(step)
+    };
+    moved.unwrap_or(day)
+}
+
+/// The events that touch `date`, whole-day ones first, then by start; indexes into `events`.
+pub fn on_day(events: &[Event], date: NaiveDate) -> Vec<usize> {
+    let from = date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    let to = from + Duration::days(1);
+    let mut found: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            // An event of no length still shows on its day.
+            (event.start < to && event.end > from)
+                || (event.start == event.end && event.start >= from && event.start < to)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    found.sort_by_key(|&index| (!events[index].all_day, events[index].start));
+    found
 }
 
 pub const DAY_MINUTES: i64 = 24 * 60;
@@ -603,6 +645,48 @@ mod tests {
             series: None,
             reminder: None,
         }
+    }
+
+    #[test]
+    fn a_month_grid_starts_on_the_monday_of_the_first_and_months_step_by_whole_months() {
+        // 1 December 2026 is a Tuesday: the grid starts on Monday 30 November.
+        let day = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert_eq!(
+            month_grid_start(day),
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+        );
+        let end_of_january = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+        assert_eq!(
+            add_months(end_of_january, 1),
+            NaiveDate::from_ymd_opt(2027, 2, 28).unwrap()
+        );
+        assert_eq!(
+            add_months(day, -12),
+            NaiveDate::from_ymd_opt(2025, 12, 17).unwrap()
+        );
+        // Six weeks from the grid start.
+        let (from, to) = range_days(month_grid_start(day), MONTH_WEEKS * 7);
+        assert_eq!((to - from).num_days(), 42);
+    }
+
+    #[test]
+    fn the_events_of_a_day_come_whole_day_first_and_include_those_that_cross_it() {
+        let friday = day(4);
+        let mut overnight = timed(day(3), (22, 0), (23, 0));
+        overnight.end = day(4).and_hms_opt(2, 0, 0).unwrap();
+        let mut all_day = timed(friday, (0, 0), (0, 0));
+        all_day.all_day = true;
+        all_day.end = day(5).and_hms_opt(0, 0, 0).unwrap();
+        let events = vec![
+            timed(friday, (9, 0), (10, 0)),
+            overnight,
+            all_day,
+            timed(day(5), (9, 0), (10, 0)),
+        ];
+        // The whole-day event, the one that crosses midnight, then the 09:00 one.
+        assert_eq!(on_day(&events, friday), [2, 1, 0]);
+        assert_eq!(on_day(&events, day(5)), [3]);
+        assert!(on_day(&events, day(6)).is_empty());
     }
 
     #[test]
