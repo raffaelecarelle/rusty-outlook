@@ -212,6 +212,10 @@ async fn remind_loop(mail: &OutlookMail) {
     loop {
         let now = Utc::now();
         let day = chrono::Duration::days(1);
+        if !crate::settings::Settings::load().notifications {
+            tokio::time::sleep(POLL).await;
+            continue;
+        }
         if let Ok(events) = mail
             .events_in(&graph::CalendarSource::Default, now, now + day)
             .await
@@ -230,6 +234,8 @@ async fn sync_loop(
     status: &Status,
     mut folder: watch::Receiver<Option<String>>,
 ) {
+    // The unread Inbox messages already seen; `None` until the first round, which only fills it.
+    let mut known: Option<std::collections::HashSet<String>> = None;
     loop {
         let mut current = folder.borrow_and_update().clone();
         say(status, "Syncing…");
@@ -243,6 +249,24 @@ async fn sync_loop(
             }
             if let Some(id) = &current {
                 mail_sync::sync_folder(mail, store, id).await?;
+            }
+            if crate::settings::Settings::load().notifications {
+                let inbox = mail.inbox_id().await?;
+                // The Inbox is read in the background even when another folder is open.
+                if current.as_deref() != Some(inbox.as_str()) {
+                    mail_sync::sync_folder(mail, store, &inbox).await?;
+                }
+                let unread: Vec<_> = store
+                    .mail_messages(&inbox, 50)?
+                    .into_iter()
+                    .filter(|message| !message.is_read)
+                    .collect();
+                if let Some(seen) = &known {
+                    for (title, text) in crate::notify::new_mail(seen, &unread) {
+                        crate::notify::show(&title, &text);
+                    }
+                }
+                known = Some(unread.into_iter().map(|message| message.id).collect());
             }
             Ok::<_, mail_sync::Error>(())
         };

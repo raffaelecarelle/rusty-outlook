@@ -10,6 +10,7 @@ mod demo;
 mod login;
 mod notify;
 mod people;
+mod settings;
 mod sync;
 mod view;
 
@@ -152,6 +153,14 @@ fn connect_managed(
     slot: Arc<Mutex<Option<browser::Browser>>>,
     shared: Shared,
 ) {
+    // The screen's "Try again" runs this whole function once more.
+    let retry: Arc<dyn Fn() + Send + Sync> = {
+        let (pending, slot, shared) = (pending.clone(), slot.clone(), shared.clone());
+        Arc::new(move || connect_managed(pending.clone(), slot.clone(), shared.clone()))
+    };
+    if let Ok(mut state) = pending.lock() {
+        state.retry = Some(retry);
+    }
     std::thread::spawn(move || {
         let say = |message: &str| {
             if let Ok(mut state) = pending.lock() {
@@ -160,6 +169,11 @@ fn connect_managed(
         };
         let outcome = (|| {
             let runtime = runtime()?;
+            // A browser left by an attempt that failed is closed before the next one starts.
+            let old = slot.lock().map_err(|error| error.to_string())?.take();
+            if let Some(old) = old {
+                let _ = runtime.block_on(old.stop());
+            }
             let browser = login::browser()?;
             *slot.lock().map_err(|error| error.to_string())? = Some(browser.clone());
             let (mail, address) = runtime.block_on(login::sign_in(&browser, say))?;

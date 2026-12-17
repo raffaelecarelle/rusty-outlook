@@ -64,6 +64,8 @@ pub struct SignIn {
     pub message: String,
     pub done: Option<Result<(Arc<Store>, UnboundedSender<Request>), String>>,
     pub failed: bool,
+    /// Starts the sign-in again; the screen offers it after a failure.
+    pub retry: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub type Pending = Arc<Mutex<SignIn>>;
@@ -152,6 +154,8 @@ pub struct MailView {
     /// The box where a folder's name is typed, and the state of deleting the open folder.
     folder_name: Entity<InputState>,
     folder_delete: DeleteState,
+    /// Desktop notifications are on (the setting, kept in a file).
+    notifications: bool,
     /// The categories of the open message, once the server said.
     categories: Option<organize::MessageCategories>,
     /// People of the organization that Enter in the search box found, for the text it was asked.
@@ -258,6 +262,7 @@ impl MailView {
             contact_delete: DeleteState::Idle,
             folder_name: cx.new(|cx| InputState::new(window, cx).placeholder("Folder name")),
             folder_delete: DeleteState::Idle,
+            notifications: crate::settings::Settings::load().notifications,
             categories: None,
             directory: Vec::new(),
             directory_query: String::new(),
@@ -1397,6 +1402,7 @@ impl MailView {
             .child(section("Folders"))
             .children(all)
             .child(self.folder_tools(cx))
+            .child(self.settings_row(cx))
     }
 
     fn pill(
@@ -1816,7 +1822,27 @@ impl MailView {
 
 impl MailView {
     /// The window while the browser starts and the user signs in.
-    fn signin_screen(&self, pending: &Pending) -> impl IntoElement {
+    /// "Try again" on the sign-in screen: clears the failure and starts the sign-in once more.
+    fn retry_signin(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        let retry = pending.lock().ok().and_then(|mut state| {
+            let retry = state.retry.clone()?;
+            *state = SignIn {
+                message: "Signing in…".into(),
+                retry: Some(retry.clone()),
+                ..SignIn::default()
+            };
+            Some(retry)
+        });
+        if let Some(retry) = retry {
+            retry();
+        }
+        cx.notify();
+    }
+
+    fn signin_screen(&self, pending: &Pending, cx: &mut Context<Self>) -> impl IntoElement {
         let (message, failed) = pending
             .lock()
             .map(|state| (state.message.clone(), state.failed))
@@ -1850,7 +1876,22 @@ impl MailView {
                                 theme::text_muted()
                             })
                             .child(message),
-                    ),
+                    )
+                    .when(failed, |column| {
+                        column.child(
+                            h_flex()
+                                .id("signin-retry")
+                                .h(px(32.))
+                                .px(px(16.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(theme::color(BLUE_FILL))
+                                .text_color(white())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_signin(cx)))
+                                .child("Try again"),
+                        )
+                    }),
             )
     }
 }
@@ -1883,7 +1924,7 @@ impl Render for MailView {
             }
         }
         if let Some(pending) = &self.pending {
-            return self.signin_screen(pending).into_any_element();
+            return self.signin_screen(&pending.clone(), cx).into_any_element();
         }
         if self.section == Section::People {
             return v_flex()
@@ -2332,7 +2373,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let pending = Arc::new(Mutex::new(SignIn {
             message: "Starting the browser…".into(),
-            ..SignIn::default()
+            ..crate::view::SignIn::default()
         }));
         let (view, cx) = cx.add_window_view(|window, cx| {
             MailView::new(
@@ -4534,6 +4575,122 @@ mod tests {
                 .and_then(|compose| compose.error.clone())
         });
         assert_eq!(error.as_deref(), Some("Add at least one recipient"));
+    }
+
+    #[gpui_kit::test]
+    fn a_send_the_server_refuses_keeps_the_composer_and_what_was_typed(cx: &mut TestAppContext) {
+        use super::ComposeKind;
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let outbox = Arc::new(Mutex::new(None));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view({
+            let outbox = outbox.clone();
+            move |window, cx| {
+                MailView::new(
+                    store,
+                    Some(wanted),
+                    Arc::default(),
+                    bodies,
+                    outbox,
+                    Arc::default(),
+                    Arc::default(),
+                    window,
+                    cx,
+                )
+            }
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_compose(ComposeKind::Blank, window, cx);
+                let compose = view.compose.as_ref().unwrap();
+                compose.to.update(cx, |input, cx| {
+                    input.set_value("a@example.test", window, cx)
+                });
+                compose
+                    .subject
+                    .update(cx, |input, cx| input.set_value("Plan", window, cx));
+                compose.body.update(cx, |input, cx| {
+                    input.set_value("Long text I typed", window, cx)
+                });
+            })
+        });
+        view.update(cx, |view, cx| view.send_compose(cx));
+        while let Ok(request) = requests.try_recv() {
+            assert!(
+                matches!(request, Request::Send(_)),
+                "only the send was asked"
+            );
+        }
+        *outbox.lock().unwrap() = Some(Err("503 Service Unavailable".into()));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        let kept = view.read_with(cx, |view, cx| {
+            view.compose.as_ref().map(|compose| {
+                (
+                    compose.error.clone(),
+                    compose.sending,
+                    compose.body.read(cx).value().to_string(),
+                    compose.subject.read(cx).value().to_string(),
+                )
+            })
+        });
+        let (error, sending, body, subject) = kept.expect("the composer stays open");
+        assert_eq!(error.as_deref(), Some("503 Service Unavailable"));
+        assert!(
+            !sending,
+            "the buttons work again, so Send can be tried once more"
+        );
+        assert_eq!(
+            (body.as_str(), subject.as_str()),
+            ("Long text I typed", "Plan")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn try_again_on_the_sign_in_screen_clears_the_failure_and_starts_it_once_more(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pending: crate::view::Pending = Arc::new(Mutex::new(crate::view::SignIn {
+            message: "Could not sign in: timeout".into(),
+            failed: true,
+            retry: Some({
+                let starts = starts.clone();
+                Arc::new(move || {
+                    starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            }),
+            ..crate::view::SignIn::default()
+        }));
+        let (view, cx) = cx.add_window_view({
+            let pending = pending.clone();
+            move |window, cx| {
+                MailView::new(
+                    Arc::new(Store::open_in_memory().unwrap()),
+                    None,
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    Arc::default(),
+                    window,
+                    cx,
+                )
+                .with_pending(pending)
+            }
+        });
+        view.update(cx, |view, cx| view.retry_signin(cx));
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let state = pending.lock().unwrap();
+        assert!(!state.failed);
+        assert_eq!(state.message, "Signing in…");
+        // The next failure can be retried too.
+        assert!(state.retry.is_some());
     }
 
     #[gpui_kit::test]

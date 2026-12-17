@@ -181,6 +181,40 @@ impl MailView {
             )
     }
 
+    /// Turns desktop notifications on or off, and keeps the choice in the settings file.
+    pub(super) fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        self.notifications = !self.notifications;
+        crate::settings::Settings {
+            notifications: self.notifications,
+        }
+        .save();
+        cx.notify();
+    }
+
+    /// The setting under the folders.
+    pub(super) fn settings_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().px(px(4.)).pt(px(12.)).child(
+            h_flex()
+                .id("notifications")
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .text_color(theme::text_soft())
+                .cursor_pointer()
+                .hover(|row| row.bg(theme::row_hover()))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_notifications(cx)))
+                .child(ic(IconName::Bell, 14., theme::text_soft()))
+                .child(if self.notifications {
+                    "Notifications: on"
+                } else {
+                    "Notifications: off"
+                }),
+        )
+    }
+
     /// Asks for the categories of the message just opened.
     pub(super) fn load_categories(&mut self, id: &str) {
         self.categories = None;

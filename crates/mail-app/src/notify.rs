@@ -14,6 +14,38 @@ pub fn show(title: &str, body: &str) {
         .spawn();
 }
 
+/// The notifications for unread Inbox messages that are not in `known`: one each for up to three,
+/// else a single one that counts them. Returns title and text.
+pub fn new_mail(
+    known: &HashSet<String>,
+    unread: &[store::MailMessageRecord],
+) -> Vec<(String, String)> {
+    let fresh: Vec<_> = unread
+        .iter()
+        .filter(|message| !message.is_read && !message.is_draft && !known.contains(&message.id))
+        .collect();
+    if fresh.len() > 3 {
+        return vec![("New mail".into(), format!("{} new messages", fresh.len()))];
+    }
+    fresh
+        .into_iter()
+        .map(|message| {
+            let from = message
+                .from_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| message.from_address.clone())
+                .unwrap_or_else(|| "Unknown sender".into());
+            let subject = if message.subject.trim().is_empty() {
+                "(No subject)".to_owned()
+            } else {
+                message.subject.clone()
+            };
+            (format!("New mail from {from}"), subject)
+        })
+        .collect()
+}
+
 /// The reminders that ring at `now`: those of events that start within their reminder time and have
 /// not rung yet. Each rings once, so `seen` keeps the ones that did. Returns title and text.
 pub fn due_reminders(
@@ -48,6 +80,38 @@ pub fn due_reminders(
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+
+    fn unread(id: &str) -> store::MailMessageRecord {
+        store::MailMessageRecord {
+            id: id.into(),
+            subject: format!("subject {id}"),
+            from_name: Some("Ann Example".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_unread_messages_not_seen_before_ring_and_many_make_one_notice() {
+        let known: HashSet<String> = ["old".to_owned()].into();
+        let mut read = unread("read");
+        read.is_read = true;
+        let mut draft = unread("draft");
+        draft.is_draft = true;
+        let list = [unread("old"), read, draft, unread("new")];
+        assert_eq!(
+            super::new_mail(&known, &list),
+            [(
+                "New mail from Ann Example".to_owned(),
+                "subject new".to_owned()
+            )]
+        );
+        let many: Vec<_> = (0..5).map(|n| unread(&format!("m{n}"))).collect();
+        assert_eq!(
+            super::new_mail(&known, &many),
+            [("New mail".to_owned(), "5 new messages".to_owned())]
+        );
+        assert!(super::new_mail(&known, &[unread("old")]).is_empty());
+    }
     use graph::EventTime;
 
     use super::*;
