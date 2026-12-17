@@ -67,6 +67,23 @@ enum Command {
     /// out and nobody else sees them), changes and reads each back, sets a category on the draft,
     /// then deletes all three. Prints booleans and counts only.
     OrganizeCheck,
+    /// Outlook: saves ONE draft with a 3200-line body (subject `rusty-outlook selftest long`) in
+    /// Drafts, to look at "Show more" in the app. Nothing is sent. With `--delete` it moves the
+    /// drafts of that subject to Deleted Items instead. Prints counts only.
+    MailLongDraft {
+        #[arg(long)]
+        delete: bool,
+    },
+    /// Outlook: to see the app notify about mail filed in a subfolder. Makes the folder
+    /// `rusty-outlook selftest sub`, waits `--wait` seconds (so a running app records it), mails
+    /// the mailbox itself, waits for it in the Inbox and moves it into the folder, as a server rule
+    /// would. With `--delete` it deletes that folder instead. Prints booleans and counts only.
+    MailSubfolderCheck {
+        #[arg(long, default_value_t = 75)]
+        wait: u64,
+        #[arg(long)]
+        delete: bool,
+    },
     /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
     /// status codes, never names or addresses.
@@ -157,6 +174,8 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::PeopleSearch { .. }
             | Command::CalendarFeaturesCheck
             | Command::OrganizeCheck
+            | Command::MailLongDraft { .. }
+            | Command::MailSubfolderCheck { .. }
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -184,6 +203,8 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::PeopleSearch { .. }
         | Command::CalendarFeaturesCheck
         | Command::OrganizeCheck
+        | Command::MailLongDraft { .. }
+        | Command::MailSubfolderCheck { .. }
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -1252,6 +1273,91 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 );
             }
             checks?;
+        }
+        Command::MailLongDraft { delete } => {
+            let mail = graph::OutlookMail::new(session);
+            const SUBJECT: &str = "rusty-outlook selftest long";
+            if delete {
+                let page = mail.messages("drafts", 50).await?;
+                let mut moved = 0;
+                for message in page
+                    .items
+                    .iter()
+                    .filter(|m| m.subject.as_deref() == Some(SUBJECT))
+                {
+                    mail.move_to(&message.id, "DeletedItems").await?;
+                    moved += 1;
+                }
+                println!("drafts moved to Deleted Items: {moved}");
+            } else {
+                let me = mail.my_address().await?;
+                let body = (1..=3200)
+                    .map(|n| format!("line {n} of the long selftest body"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let draft = graph::NewMail {
+                    subject: SUBJECT.into(),
+                    body,
+                    html: false,
+                    to: vec![me],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    attachments: Vec::new(),
+                    thread: None,
+                    draft_id: None,
+                    save_to_sent: true,
+                };
+                mail.save_draft(&draft).await?;
+                println!("long draft saved: 3200 lines");
+            }
+        }
+        Command::MailSubfolderCheck { wait, delete } => {
+            let mail = graph::OutlookMail::new(session);
+            const FOLDER: &str = "rusty-outlook selftest sub";
+            const SUBJECT: &str = "rusty-outlook selftest subfolder";
+            if delete {
+                let folders = mail.folders().await?;
+                let mut gone = 0;
+                for folder in folders.iter().filter(|f| f.display_name == FOLDER) {
+                    mail.delete_folder(&folder.id).await?;
+                    gone += 1;
+                }
+                println!("folders deleted: {gone}");
+                return Ok(());
+            }
+            let folder = mail.create_folder(FOLDER, None).await?;
+            println!("folder created");
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            let me = mail.my_address().await?;
+            mail.send(&graph::NewMail {
+                subject: SUBJECT.into(),
+                body: "Sent to the mailbox itself by the selftest. Safe to delete.".into(),
+                html: false,
+                to: vec![me],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                attachments: Vec::new(),
+                thread: None,
+                draft_id: None,
+                save_to_sent: false,
+            })
+            .await?;
+            println!("mail sent to the mailbox itself");
+            let mut moved = false;
+            for _ in 0..30 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let page = mail.messages("inbox", 10).await?;
+                if let Some(message) = page
+                    .items
+                    .iter()
+                    .find(|m| m.subject.as_deref() == Some(SUBJECT))
+                {
+                    mail.move_to(&message.id, &folder).await?;
+                    moved = true;
+                    break;
+                }
+            }
+            println!("arrived and moved into the folder: {moved}");
         }
         Command::CalendarRespondCheck => {
             let mail = graph::OutlookMail::new(session);

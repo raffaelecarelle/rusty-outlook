@@ -14,18 +14,62 @@ pub fn show(title: &str, body: &str) {
         .spawn();
 }
 
-/// The notifications for unread Inbox messages that are not in `known`: one each for up to three,
-/// else a single one that counts them. Returns title and text.
+/// Folders whose new mail never rings: what the owner sent, threw away or filed on purpose.
+// ponytail: by name, in English and Italian, as `organize::is_system_folder` does.
+pub fn quiet_folder(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "sent items",
+        "posta inviata",
+        "elementi inviati",
+        "deleted items",
+        "posta eliminata",
+        "elementi eliminati",
+        "junk email",
+        "posta indesiderata",
+        "drafts",
+        "bozze",
+        "outbox",
+        "posta in uscita",
+        "archive",
+        "archivio",
+        "conversation history",
+        "cronologia conversazioni",
+        "notes",
+        "note",
+        "rss feeds",
+        "feed rss",
+        "trash",
+        "sync issues",
+        "problemi di sincronizzazione",
+    ];
+    NAMES.contains(&name.trim().to_lowercase().as_str())
+}
+
+/// The notifications for unread messages of `folder` that came in since `since` (seconds) and
+/// have not rung yet; `rung` keeps what did. One each for up to three, else a single one that
+/// counts them. A message of a folder other than the Inbox says which folder in its text.
+/// Returns title and text.
 pub fn new_mail(
-    known: &HashSet<String>,
+    rung: &mut HashSet<String>,
+    since: i64,
+    folder: Option<&str>,
     unread: &[store::MailMessageRecord],
 ) -> Vec<(String, String)> {
     let fresh: Vec<_> = unread
         .iter()
-        .filter(|message| !message.is_read && !message.is_draft && !known.contains(&message.id))
+        .filter(|message| {
+            !message.is_read
+                && !message.is_draft
+                && message.received_at >= since
+                && rung.insert(message.id.clone())
+        })
         .collect();
+    let place = folder.map(|name| format!(" ({name})")).unwrap_or_default();
     if fresh.len() > 3 {
-        return vec![("New mail".into(), format!("{} new messages", fresh.len()))];
+        return vec![(
+            "New mail".into(),
+            format!("{} new messages{place}", fresh.len()),
+        )];
     }
     fresh
         .into_iter()
@@ -41,7 +85,7 @@ pub fn new_mail(
             } else {
                 message.subject.clone()
             };
-            (format!("New mail from {from}"), subject)
+            (format!("New mail from {from}"), format!("{subject}{place}"))
         })
         .collect()
 }
@@ -91,27 +135,60 @@ mod tests {
     }
 
     #[test]
-    fn only_unread_messages_not_seen_before_ring_and_many_make_one_notice() {
-        let known: HashSet<String> = ["old".to_owned()].into();
+    fn only_new_unread_messages_ring_once_and_many_make_one_notice() {
+        let mut rung: HashSet<String> = HashSet::new();
+        let at = |mut message: store::MailMessageRecord, seconds: i64| {
+            message.received_at = seconds;
+            message
+        };
         let mut read = unread("read");
         read.is_read = true;
         let mut draft = unread("draft");
         draft.is_draft = true;
-        let list = [unread("old"), read, draft, unread("new")];
+        // Received before `since` (100) does not ring; read ones and drafts do not either.
+        let list = [
+            at(unread("old"), 50),
+            at(read, 200),
+            at(draft, 200),
+            at(unread("new"), 200),
+        ];
         assert_eq!(
-            super::new_mail(&known, &list),
+            super::new_mail(&mut rung, 100, None, &list),
             [(
                 "New mail from Ann Example".to_owned(),
                 "subject new".to_owned()
             )]
         );
-        let many: Vec<_> = (0..5).map(|n| unread(&format!("m{n}"))).collect();
+        // The same message does not ring twice.
+        assert!(super::new_mail(&mut rung, 100, None, &list).is_empty());
+        // A folder other than the Inbox is named; many make one notice.
+        let one = [at(unread("filed"), 300)];
         assert_eq!(
-            super::new_mail(&known, &many),
-            [("New mail".to_owned(), "5 new messages".to_owned())]
+            super::new_mail(&mut rung, 100, Some("Projects"), &one),
+            [(
+                "New mail from Ann Example".to_owned(),
+                "subject filed (Projects)".to_owned()
+            )]
         );
-        assert!(super::new_mail(&known, &[unread("old")]).is_empty());
+        let many: Vec<_> = (0..5).map(|n| at(unread(&format!("m{n}")), 300)).collect();
+        assert_eq!(
+            super::new_mail(&mut rung, 100, Some("Projects"), &many),
+            [(
+                "New mail".to_owned(),
+                "5 new messages (Projects)".to_owned()
+            )]
+        );
     }
+
+    #[test]
+    fn the_folders_the_owner_throws_or_files_away_stay_quiet() {
+        assert!(super::quiet_folder("Junk Email"));
+        assert!(super::quiet_folder(" Posta Inviata "));
+        assert!(super::quiet_folder("Trash"));
+        assert!(!super::quiet_folder("Inbox"));
+        assert!(!super::quiet_folder("Projects"));
+    }
+
     use graph::EventTime;
 
     use super::*;

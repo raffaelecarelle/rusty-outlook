@@ -255,8 +255,14 @@ async fn sync_loop(
     status: &Status,
     mut folder: watch::Receiver<Option<String>>,
 ) {
-    // The unread Inbox messages already seen; `None` until the first round, which only fills it.
-    let mut known: Option<std::collections::HashSet<String>> = None;
+    // New-mail notifications: only what comes in after the app started rings, each message once.
+    // A folder other than the Inbox is read when its unread count rises (a server rule filing mail
+    // there); the first sight of a folder only records its count.
+    // ponytail: a message arriving in the same round as another is read, or a count that falls and
+    // rises between two rounds, is missed.
+    let started = Utc::now().timestamp();
+    let mut rung = std::collections::HashSet::<String>::new();
+    let mut unread_counts = std::collections::HashMap::<String, u32>::new();
     loop {
         let mut current = folder.borrow_and_update().clone();
         say(status, "Syncing…");
@@ -277,21 +283,31 @@ async fn sync_loop(
             }
             if crate::settings::Settings::load().notifications {
                 let inbox = mail.inbox_id().await?;
-                // The Inbox is read in the background even when another folder is open.
-                if current.as_deref() != Some(inbox.as_str()) {
-                    mail_sync::sync_folder(mail, store, &inbox).await?;
-                }
-                let unread: Vec<_> = store
-                    .mail_messages(&inbox, 50)?
-                    .into_iter()
-                    .filter(|message| !message.is_read)
-                    .collect();
-                if let Some(seen) = &known {
-                    for (title, text) in crate::notify::new_mail(seen, &unread) {
+                for folder in store.mail_folders()? {
+                    let is_inbox = folder.id == inbox;
+                    if !is_inbox && crate::notify::quiet_folder(&folder.name) {
+                        continue;
+                    }
+                    let before = unread_counts.insert(folder.id.clone(), folder.unread);
+                    let rose = before.is_some_and(|before| folder.unread > before);
+                    // The Inbox is read every round, even when another folder is open.
+                    if !(is_inbox || rose) {
+                        continue;
+                    }
+                    if current.as_deref() != Some(folder.id.as_str()) {
+                        timed(
+                            "sync_folder (watched)",
+                            mail_sync::sync_folder(mail, store, &folder.id),
+                        )
+                        .await?;
+                    }
+                    let unread = store.mail_messages(&folder.id, 50)?;
+                    let place = (!is_inbox).then_some(folder.name.as_str());
+                    for (title, text) in crate::notify::new_mail(&mut rung, started, place, &unread)
+                    {
                         crate::notify::show(&title, &text);
                     }
                 }
-                known = Some(unread.into_iter().map(|message| message.id).collect());
             }
             Ok::<_, mail_sync::Error>(())
         };
