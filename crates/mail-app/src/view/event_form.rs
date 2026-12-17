@@ -1,6 +1,8 @@
 //! The form of a new event, over the right of the Calendar tab.
 
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, NaiveTime};
+use gpui_kit::component::date_picker::{DatePicker, DatePickerState};
+use gpui_kit::component::time_field::{TimeField, TimeFieldState};
 use graph::{Guest, NewEvent};
 
 use super::*;
@@ -10,9 +12,9 @@ use crate::sync::Request;
 /// The event being written. It takes the place of the detail panel.
 pub(super) struct EventForm {
     pub(super) title: Entity<InputState>,
-    pub(super) date: Entity<InputState>,
-    pub(super) start: Entity<InputState>,
-    pub(super) end: Entity<InputState>,
+    pub(super) date: Entity<DatePickerState>,
+    pub(super) start: Entity<TimeFieldState>,
+    pub(super) end: Entity<TimeFieldState>,
     pub(super) location: Entity<InputState>,
     pub(super) attendees: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
@@ -27,6 +29,26 @@ pub(super) struct EventForm {
     pub(super) editing: Option<String>,
     /// The guests the event had when the form opened; the list goes only if the field changes it.
     pub(super) guests: Vec<Guest>,
+}
+
+impl EventForm {
+    /// Sets the day and the two times of the form.
+    #[cfg(test)]
+    pub(super) fn set_when(
+        &self,
+        day: NaiveDate,
+        from: NaiveTime,
+        to: NaiveTime,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.date
+            .update(cx, |picker, cx| picker.set_date(day, window, cx));
+        self.start
+            .update(cx, |field, cx| field.set_time(from, window, cx));
+        self.end
+            .update(cx, |field, cx| field.set_time(to, window, cx));
+    }
 }
 
 impl MailView {
@@ -106,9 +128,25 @@ impl MailView {
             })
             .unwrap_or_default();
         let title = input(title_text, "Add a title", cx, window);
-        let date = input(date, "2026-12-18", cx, window);
-        let start = input(start, "09:00", cx, window);
-        let end = input(end, "10:00", cx, window);
+        let (day, from, to) = (
+            NaiveDate::parse_from_str(&date, "%Y-%m-%d").unwrap_or(day),
+            NaiveTime::parse_from_str(&start, "%H:%M").unwrap_or_default(),
+            NaiveTime::parse_from_str(&end, "%H:%M").unwrap_or_default(),
+        );
+        let date = cx.new(|cx| {
+            let mut picker = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
+            picker.set_date(day, window, cx);
+            picker
+        });
+        let time_field = |time: NaiveTime, cx: &mut Context<Self>, window: &mut Window| {
+            cx.new(|cx| {
+                let mut field = TimeFieldState::new(window, cx);
+                field.set_time(time, window, cx);
+                field
+            })
+        };
+        let start = time_field(from, cx, window);
+        let end = time_field(to, cx, window);
         let location = input(place, "Optional", cx, window);
         let attendees = input(invited, "Optional: name@example.com, …", cx, window);
         let body = cx.new(|cx| {
@@ -149,12 +187,17 @@ impl MailView {
     fn form_event(&self, cx: &Context<Self>) -> Result<NewEvent, String> {
         let form = self.event_form.as_ref().ok_or("nothing to save")?;
         let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        let (title, date, start, end) = (
-            text(&form.title),
-            text(&form.date),
-            text(&form.start),
-            text(&form.end),
-        );
+        // The pickers hold a date and times; the form turns them into the text the parser reads.
+        let date = form
+            .date
+            .read(cx)
+            .date()
+            .start()
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        let clock =
+            |field: &Entity<TimeFieldState>| field.read(cx).time().format("%H:%M").to_string();
+        let (title, start, end) = (text(&form.title), clock(&form.start), clock(&form.end));
         let (location, attendees) = (text(&form.location), text(&form.attendees));
         let body = form.body.read(cx).value().to_string();
         calendar::new_event(&FormText {
@@ -230,6 +273,7 @@ impl MailView {
                     location: event.location,
                     show_as: ShowAs::Busy,
                     calendar: index,
+                    cancelled: false,
                 });
             }
         }
@@ -428,9 +472,18 @@ impl MailView {
                         .when(!editing, |panel| {
                             panel.child(field("Calendar", self.calendar_choice(form.calendar, cx)))
                         })
-                        .child(field("Date", plain(&form.date)))
-                        .child(field("From", plain(&form.start)))
-                        .child(field("To", plain(&form.end)))
+                        .child(field(
+                            "Date",
+                            DatePicker::new(&form.date)
+                                .cleanable(false)
+                                .appearance(false)
+                                .into_any_element(),
+                        ))
+                        .child(field(
+                            "From",
+                            TimeField::new(&form.start).into_any_element(),
+                        ))
+                        .child(field("To", TimeField::new(&form.end).into_any_element()))
                         .child(field("Where", plain(&form.location)))
                         .child(field("Invite", plain(&form.attendees)))
                         // ponytail: the description is set on a new event, not edited.

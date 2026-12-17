@@ -8,10 +8,11 @@ use graph::Rsvp;
 
 use crate::sync::CalendarAnswer;
 
-/// The grid shows these hours; events outside them are cut at its edges.
-// ponytail: working hours only (no scrolling to a night shift); the REST API has the hours.
-const FIRST_HOUR: i64 = 7;
-const LAST_HOUR: i64 = 20;
+/// The grid shows the whole day and scrolls.
+const FIRST_HOUR: i64 = 0;
+const LAST_HOUR: i64 = 24;
+/// The grid opens scrolled to this hour.
+const OPEN_HOUR: i64 = 7;
 const HOUR_HEIGHT: f32 = 52.;
 const GUTTER: f32 = 56.;
 /// Smallest height of an event block, so a short one stays readable.
@@ -142,6 +143,8 @@ impl MailView {
     pub(super) fn open_calendar(&mut self, cx: &mut Context<Self>) {
         self.section = Section::Calendar;
         if self.calendar_state == CalendarState::Idle {
+            self.grid_scroll
+                .set_offset(point(px(0.), px(-(OPEN_HOUR as f32 * HOUR_HEIGHT))));
             match &self.wanted {
                 Some(wanted) => {
                     let _ = wanted.send(Request::Calendars);
@@ -544,6 +547,9 @@ impl MailView {
                                         .bg(theme::color(fill))
                                         .truncate()
                                         .text_size(px(12.))
+                                        .when(event.cancelled, |title| {
+                                            title.line_through().text_color(theme::text_muted())
+                                        })
                                         .child(event.title.clone()),
                                 ),
                         ),
@@ -648,6 +654,11 @@ impl MailView {
                                                 div()
                                                     .truncate()
                                                     .font_weight(FontWeight::SEMIBOLD)
+                                                    .when(event.cancelled, |title| {
+                                                        title
+                                                            .line_through()
+                                                            .text_color(theme::text_muted())
+                                                    })
                                                     .child(event.title.clone()),
                                             )
                                             .when(block_height >= 36., |card| {
@@ -692,6 +703,7 @@ impl MailView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
+                        .track_scroll(&self.grid_scroll)
                         .child(body),
                 ),
         );
@@ -853,7 +865,7 @@ impl MailView {
                         content.child(row("Organizer", detail.organizer.clone()))
                     })
                     .child(row("Your response", detail.response.to_owned()));
-                if detail.can_respond {
+                if detail.can_respond && !event.cancelled {
                     let sending = self.respond_state == RespondState::Sending;
                     let button = |label: &'static str, answer: Rsvp, word: &'static str| {
                         let current = detail.response == word;
@@ -975,7 +987,7 @@ impl MailView {
                     let sending = self.delete_state == DeleteState::Sending;
                     let red = theme::color(0xd13438);
                     // Only an event of the owner's, at set times, can be changed from here.
-                    let can_edit = !detail.can_respond && !event.all_day;
+                    let can_edit = !detail.can_respond && !event.all_day && !event.cancelled;
                     let edit = h_flex()
                         .id("event-edit")
                         .h(px(30.))

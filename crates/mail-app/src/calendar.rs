@@ -28,16 +28,13 @@ pub struct Event {
     pub show_as: ShowAs,
     /// Index into the list of calendars shown.
     pub calendar: usize,
+    /// The organizer cancelled it: it shows struck through and takes no answer.
+    pub cancelled: bool,
 }
 
 impl Event {
-    /// An event in the local time zone; `None` for a cancelled one or one whose times do not
-    /// parse.
-    // ponytail: cancelled events are left out; Outlook shows them struck through.
+    /// An event in the local time zone; `None` for one whose times do not parse.
     pub fn from_server(event: &CalendarEvent) -> Option<Event> {
-        if event.is_cancelled {
-            return None;
-        }
         let local = |time: &graph::EventTime| {
             time.utc()
                 .map(|utc| utc.with_timezone(&Local).naive_local())
@@ -65,6 +62,7 @@ impl Event {
                 _ => ShowAs::Busy,
             },
             calendar: event.calendar,
+            cancelled: event.is_cancelled,
         })
     }
 }
@@ -542,6 +540,7 @@ mod tests {
             location: String::new(),
             show_as: ShowAs::Busy,
             calendar: 0,
+            cancelled: false,
         }
     }
 

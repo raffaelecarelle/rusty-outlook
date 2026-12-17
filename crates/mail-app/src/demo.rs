@@ -116,6 +116,8 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
         location: location.into(),
         show_as,
         calendar: 0,
+        // The organizer called the vendor off: it shows struck through.
+        cancelled: title == "Vendor call",
     };
     vec![
         timed(
@@ -191,6 +193,7 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
             location: String::new(),
             show_as: ShowAs::Oof,
             calendar: 0,
+            cancelled: false,
         },
     ]
 }
@@ -248,6 +251,7 @@ pub fn events_of(monday: chrono::NaiveDate, calendar: usize) -> Vec<crate::calen
         location: String::new(),
         show_as: ShowAs::Busy,
         calendar,
+        cancelled: false,
     }]
 }
 

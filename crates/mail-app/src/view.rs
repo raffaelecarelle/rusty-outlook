@@ -150,6 +150,8 @@ pub struct MailView {
     calendar_slot: Calendar,
     /// The event whose detail panel is open (index into `events`) and what it shows.
     selected_event: Option<usize>,
+    /// Scroll position of the day grid, set to the morning when the tab first opens.
+    grid_scroll: ScrollHandle,
     event_detail: DetailState,
     respond_state: RespondState,
     delete_state: DeleteState,
@@ -221,6 +223,7 @@ impl MailView {
             calendar_state: CalendarState::Idle,
             calendar_slot: Arc::new(Mutex::new(Vec::new())),
             selected_event: None,
+            grid_scroll: ScrollHandle::new(),
             event_detail: DetailState::Loading,
             respond_state: RespondState::Idle,
             delete_state: DeleteState::Idle,
@@ -2357,7 +2360,7 @@ mod tests {
         view.update(cx, |view, cx| view.tick(false, cx));
         assert!(view.read_with(cx, |view, _| view.events.is_empty()));
 
-        // The answer for this week shows; a cancelled event does not.
+        // The answer for this week shows; a cancelled event shows too, marked.
         let mut cancelled = event("gone");
         cancelled.is_cancelled = true;
         calendar
@@ -2369,8 +2372,10 @@ mod tests {
             ));
         view.update(cx, |view, cx| view.tick(false, cx));
         view.read_with(cx, |view, _| {
-            assert_eq!(view.events.len(), 1);
-            assert_eq!(view.events[0].title, "here");
+            assert_eq!(view.events.len(), 2);
+            let here = view.events.iter().find(|e| e.title == "here").unwrap();
+            let gone = view.events.iter().find(|e| e.title == "gone").unwrap();
+            assert!(!here.cancelled && gone.cancelled);
             assert!(view.calendar_state == super::calendar_pane::CalendarState::Ready);
         });
 
@@ -2654,12 +2659,13 @@ mod tests {
                 let form = view.event_form.as_ref().unwrap();
                 form.title
                     .update(cx, |input, cx| input.set_value("Plan", window, cx));
-                form.date
-                    .update(cx, |input, cx| input.set_value("2027-01-12", window, cx));
-                form.start
-                    .update(cx, |input, cx| input.set_value("09:30", window, cx));
-                form.end
-                    .update(cx, |input, cx| input.set_value("10:00", window, cx));
+                form.set_when(
+                    chrono::NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                    chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+                    window,
+                    cx,
+                );
                 form.attendees.update(cx, |input, cx| {
                     input.set_value("ann@example.test", window, cx)
                 });
@@ -2776,12 +2782,13 @@ mod tests {
                     let form = view.event_form.as_ref().unwrap();
                     form.title
                         .update(cx, |input, cx| input.set_value("Plan", window, cx));
-                    form.date
-                        .update(cx, |input, cx| input.set_value("2027-01-12", window, cx));
-                    form.start
-                        .update(cx, |input, cx| input.set_value("09:30", window, cx));
-                    form.end
-                        .update(cx, |input, cx| input.set_value("10:00", window, cx));
+                    form.set_when(
+                        chrono::NaiveDate::from_ymd_opt(2027, 1, 12).unwrap(),
+                        chrono::NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+                        chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+                        window,
+                        cx,
+                    );
                 })
             })
         };
@@ -3401,14 +3408,9 @@ mod tests {
                 "ann@example.test, bob@example.test"
             );
             assert_eq!(form.title.read(cx).value().as_ref(), "Event e1");
-            assert_eq!(
-                form.start.read(cx).value().as_ref(),
-                start.format("%H:%M").to_string()
-            );
-            assert_eq!(
-                form.end.read(cx).value().as_ref(),
-                end.format("%H:%M").to_string()
-            );
+            assert_eq!(form.start.read(cx).time(), start.time());
+            assert_eq!(form.end.read(cx).time(), end.time());
+            assert_eq!(form.date.read(cx).date().start(), Some(start.date()));
         });
         cx.update(|window, app| {
             view.update(app, |view, cx| {
