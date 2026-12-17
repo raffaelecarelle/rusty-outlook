@@ -138,6 +138,14 @@ enum Command {
     MailInbox,
     /// Outlook: how the images in the newest inbox messages are referenced (counts only).
     MailImageCheck,
+    /// Outlook: writes the HTML body of the newest inbox message whose subject contains the text
+    /// to a file, to reproduce a rendering problem on your own machine. Prints booleans only.
+    MailHtmlDump {
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     Chats {
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -165,6 +173,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailFolders
             | Command::MailInbox
             | Command::MailImageCheck
+            | Command::MailHtmlDump { .. }
             | Command::RestGet { .. }
             | Command::MailSelftest
             | Command::MailDraftCheck
@@ -195,6 +204,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailFolders
         | Command::MailInbox
         | Command::MailImageCheck
+        | Command::MailHtmlDump { .. }
         | Command::RestGet { .. }
         | Command::MailSelftest
         | Command::MailDraftCheck
@@ -1729,6 +1739,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             // cid (picture sent along), https, http, data, anything else
             let mut kinds = [0usize; 5];
             let mut inline_files = 0;
+            let mut cid_matched = 0;
             for item in &page.items {
                 let message = mail.message(&item.id).await?;
                 let Some(body) = message.body else { continue };
@@ -1758,18 +1769,24 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 }
                 if found {
                     with_images += 1;
-                    if message.has_attachments == Some(true) {
-                        inline_files += mail
-                            .attachments(&item.id)
-                            .await?
-                            .iter()
-                            .filter(|file| file.is_inline)
-                            .count();
+                    if message.has_attachments == Some(true) || lower.contains("cid:") {
+                        let files = mail.attachments(&item.id).await?;
+                        for file in files.iter().filter(|file| file.is_inline) {
+                            inline_files += 1;
+                            if let Ok((Some(id), _)) =
+                                mail.attachment_file(&item.id, &file.id).await
+                                && body
+                                    .content
+                                    .contains(&format!("cid:{}", id.trim_matches(['<', '>'])))
+                            {
+                                cid_matched += 1;
+                            }
+                        }
                     }
                 }
             }
             println!(
-                "{} messages, {html} html, {with_images} with <img>; img src: cid {}, https {}, http {}, data {}, other {}; inline attachments {inline_files}",
+                "{} messages, {html} html, {with_images} with <img>; img src: cid {}, https {}, http {}, data {}, other {}; inline attachments {inline_files}, of which found by ContentId in a body: {cid_matched}",
                 page.items.len(),
                 kinds[0],
                 kinds[1],
@@ -1777,6 +1794,23 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 kinds[3],
                 kinds[4]
             );
+        }
+        Command::MailHtmlDump { subject, out } => {
+            let mail = graph::OutlookMail::new(session);
+            let page = mail.messages("inbox", 50).await?;
+            let found = page.items.iter().find(|item| {
+                item.subject
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&subject.to_lowercase()))
+            });
+            let body = match found {
+                Some(item) => mail.message(&item.id).await?.body,
+                None => None,
+            };
+            println!("found: {}", body.is_some());
+            if let Some(body) = body {
+                std::fs::write(&out, body.content)?;
+            }
         }
         _ => unreachable!(),
     }

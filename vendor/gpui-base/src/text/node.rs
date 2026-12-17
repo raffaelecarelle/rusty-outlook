@@ -2202,7 +2202,7 @@ impl Paragraph {
 
         if self.should_render_inline_flow() {
             return InlineFlow::new(
-                leaf_element_id(fade_key),
+                leaf_element_id(fade_key, self),
                 self.inline_flow_items(fade_key, fades, backgrounds, node_cx, cx),
                 node_cx.link_click_handler.clone(),
             )
@@ -2383,7 +2383,7 @@ impl Paragraph {
         }
 
         div()
-            .id(leaf_element_id(fade_key))
+            .id(leaf_element_id(fade_key, self))
             .children(child_nodes)
             .into_any_element()
     }
@@ -2576,8 +2576,13 @@ fn block_element_id(kind: &'static str, span: Option<Span>, ix: usize) -> Elemen
 /// objects are accessibility nodes, or an image, whose element state is its
 /// animation. The leaf key is unique per paragraph in a parsed Markdown
 /// document; the HTML parser records no spans, so its paragraphs share one.
-fn leaf_element_id(fade_key: Option<TextLeafKey>) -> ElementId {
-    fade_key.map_or_else(|| ElementId::from("p"), ElementId::from)
+fn leaf_element_id<T>(fade_key: Option<TextLeafKey>, paragraph: &T) -> ElementId {
+    // Without a key the paragraph's address in the document keeps ids apart: two flows with one
+    // id share their layout cache and one paints with the other's fragments (index out of bounds).
+    fade_key.map_or_else(
+        || ElementId::NamedInteger("p".into(), paragraph as *const T as usize as u64),
+        ElementId::from,
+    )
 }
 
 /// `block` with `gap` below it. The box only exists to hold the padding,

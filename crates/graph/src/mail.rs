@@ -197,9 +197,6 @@ pub struct MailAttachment {
     /// Shown inside the body (a picture in a signature), not as a file.
     #[serde(default)]
     pub is_inline: bool,
-    /// What a `cid:` picture in the HTML body points at.
-    #[serde(default)]
-    pub content_id: Option<String>,
     /// `#Microsoft.OutlookServices.FileAttachment`, or an item or a reference attachment.
     #[serde(default, rename = "@odata.type")]
     pub kind: Option<String>,
@@ -297,7 +294,7 @@ pub(crate) fn move_url(id: &str) -> String {
 
 pub(crate) fn attachments_url(message: &str) -> String {
     format!(
-        "{}/attachments?$select=Id,Name,ContentType,Size,IsInline,ContentId",
+        "{}/attachments?$select=Id,Name,ContentType,Size,IsInline",
         message_url(message)
     )
 }
@@ -563,6 +560,16 @@ impl OutlookMail {
     /// The bytes of a file attachment. The REST API sends them as base64 inside the JSON, so
     /// the whole file is in memory twice or more: callers cap the size first.
     pub async fn attachment_bytes(&self, message: &str, attachment: &str) -> Result<Vec<u8>> {
+        Ok(self.attachment_file(message, attachment).await?.1)
+    }
+
+    /// A file attachment's `ContentId` (what a `cid:` picture in the HTML body points at; the
+    /// list does not carry it) and its bytes.
+    pub async fn attachment_file(
+        &self,
+        message: &str,
+        attachment: &str,
+    ) -> Result<(Option<String>, Vec<u8>)> {
         let url = attachment_url(message, attachment);
         ensure_outlook_url(&url)?;
         let answer = self
@@ -572,9 +579,11 @@ impl OutlookMail {
         let text = answer.body["ContentBytes"]
             .as_str()
             .ok_or_else(|| Error::Decode("the attachment has no ContentBytes".into()))?;
-        STANDARD
+        let bytes = STANDARD
             .decode(text)
-            .map_err(|error| Error::Decode(format!("attachment is not base64: {error}")))
+            .map_err(|error| Error::Decode(format!("attachment is not base64: {error}")))?;
+        let id = answer.body["ContentId"].as_str().map(str::to_owned);
+        Ok((id, bytes))
     }
 
     /// Moves a message to a folder given by id or well-known name (`DeletedItems`, `Archive`).
@@ -863,13 +872,12 @@ mod tests {
              "Name": "plan.pdf", "ContentType": "application/pdf", "Size": 2048, "IsInline": false},
             {"@odata.type": "#Microsoft.OutlookServices.ItemAttachment", "Id": "a2",
              "Name": "Forwarded mail", "Size": 10, "IsInline": false},
-            {"Id": "a3", "Name": "logo.png", "IsInline": true, "ContentId": "logo@1"}
+            {"Id": "a3", "Name": "logo.png", "IsInline": true}
         ]}))
         .unwrap();
         let files: Vec<_> = page.items.iter().map(MailAttachment::is_file).collect();
         assert_eq!(files, [true, false, true]);
         assert_eq!((page.items[0].size, page.items[2].is_inline), (2048, true));
-        assert_eq!(page.items[2].content_id.as_deref(), Some("logo@1"));
         assert_eq!(
             attachment_url("m/1", "a=="),
             format!(

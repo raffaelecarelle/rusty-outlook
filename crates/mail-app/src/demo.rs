@@ -105,7 +105,6 @@ pub fn attachments(attachments: &crate::sync::Attachments) {
             content_type: Some(content_type.into()),
             size,
             is_inline: false,
-            content_id: None,
             kind: None,
         };
         attachments.insert(
