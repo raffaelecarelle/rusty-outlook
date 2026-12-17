@@ -600,14 +600,16 @@ impl OutlookMail {
     /// The calendars of the mailbox (own and shared) and the groups it joined. A tenant that
     /// does not let the owner list groups gives an empty group list, not an error.
     pub async fn calendars(&self) -> Result<CalendarCatalog> {
-        let me = self.my_address().await.unwrap_or_default();
-        let page = self
-            .get_page_with::<RawCalendar>(&calendars_url(), None, CALENDAR_SCOPE)
-            .await?;
-        let groups = match self
-            .get_page_with::<RawGroup>(&groups_url(), None, CALENDAR_SCOPE)
-            .await
-        {
+        // Three independent reads, asked together: one after the other they took 2 to 4 s live.
+        let (calendars, groups_link) = (calendars_url(), groups_url());
+        let (me, page, groups) = tokio::join!(
+            self.my_address(),
+            self.get_page_with::<RawCalendar>(&calendars, None, CALENDAR_SCOPE),
+            self.get_page_with::<RawGroup>(&groups_link, None, CALENDAR_SCOPE),
+        );
+        let me = me.unwrap_or_default();
+        let page = page?;
+        let groups = match groups {
             Ok(page) => page.items,
             Err(_) => Vec::new(),
         };

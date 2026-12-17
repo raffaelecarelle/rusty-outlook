@@ -205,6 +205,25 @@ pub fn spawn(
     wanted
 }
 
+/// With `RUSTY_OUTLOOK_TRACE` set, one line on stderr per step with the time since the sync thread
+/// started and how long the step took: names and durations only, never mail, names or addresses.
+async fn timed<T>(label: &str, step: impl std::future::Future<Output = T>) -> T {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    if std::env::var_os("RUSTY_OUTLOOK_TRACE").is_none() {
+        return step.await;
+    }
+    let began = std::time::Instant::now();
+    eprintln!("[{:>7} ms] {label}: start", start.elapsed().as_millis());
+    let out = step.await;
+    eprintln!(
+        "[{:>7} ms] {label}: done in {} ms",
+        start.elapsed().as_millis(),
+        began.elapsed().as_millis()
+    );
+    out
+}
+
 /// Every minute, rings the reminders of the events of the default calendar that start soon.
 // ponytail: only the default calendar and only the next day, polled; no push from the server.
 async fn remind_loop(mail: &OutlookMail) {
@@ -216,9 +235,11 @@ async fn remind_loop(mail: &OutlookMail) {
             tokio::time::sleep(POLL).await;
             continue;
         }
-        if let Ok(events) = mail
-            .events_in(&graph::CalendarSource::Default, now, now + day)
-            .await
+        if let Ok(events) = timed(
+            "remind events_in",
+            mail.events_in(&graph::CalendarSource::Default, now, now + day),
+        )
+        .await
         {
             for (title, text) in crate::notify::due_reminders(&events, now, &mut seen) {
                 crate::notify::show(&title, &text);
@@ -240,7 +261,7 @@ async fn sync_loop(
         let mut current = folder.borrow_and_update().clone();
         say(status, "Syncing…");
         let round = async {
-            mail_sync::sync_folders(mail, store).await?;
+            timed("sync_folders", mail_sync::sync_folders(mail, store)).await?;
             if current.is_none() {
                 current = store
                     .mail_folders()?
@@ -248,7 +269,11 @@ async fn sync_loop(
                     .map(|folder| folder.id.clone());
             }
             if let Some(id) = &current {
-                mail_sync::sync_folder(mail, store, id).await?;
+                timed(
+                    "sync_folder (open folder)",
+                    mail_sync::sync_folder(mail, store, id),
+                )
+                .await?;
             }
             if crate::settings::Settings::load().notifications {
                 let inbox = mail.inbox_id().await?;
@@ -431,7 +456,9 @@ async fn serve(
             }
         }
         if wanted_list {
-            let result = mail.calendars().await.map_err(|error| error.to_string());
+            let result = timed("calendars", mail.calendars())
+                .await
+                .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::List(result));
             }
@@ -441,7 +468,7 @@ async fn serve(
             let mut failed = Vec::new();
             let mut last_error = String::new();
             for (index, source) in &sources {
-                match mail.events_in(source, from, to).await {
+                match timed("events_in", mail.events_in(source, from, to)).await {
                     Ok(mut found) => {
                         for event in &mut found {
                             event.calendar = *index;
