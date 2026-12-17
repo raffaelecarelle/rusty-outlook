@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 app-base.workspace = true
+browser.workspace = true
 chrono.workspace = true
 directories.workspace = true
 gpui-kit.workspace = true

@@ -1,9 +1,12 @@
-//! Rusty Outlook: a native Outlook mail client. `--demo` runs on synthetic data.
+//! Rusty Outlook: a native Outlook mail client. It starts a browser of its own and asks for the
+//! Outlook sign-in once; `--endpoint URL` uses a browser the user started, `--demo` runs on
+//! synthetic data.
 
 mod attachment;
 mod body;
 mod compose;
 mod demo;
+mod login;
 mod sync;
 mod view;
 
@@ -79,14 +82,27 @@ fn default_cache_path(address: &str) -> Option<PathBuf> {
     Some(dirs.data_dir().join(cache_file_name(address)?))
 }
 
-/// Signs in through the browser on `endpoint` and reads the mailbox address. The runtime must
-/// outlive the session, so it is returned with it.
-fn connect(endpoint: &str) -> Result<(tokio::runtime::Runtime, OutlookMail, String), String> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+/// A mailbox ready to read, with the runtime that its session needs and, when the app started
+/// the browser itself, that browser.
+type Connected = (
+    tokio::runtime::Runtime,
+    OutlookMail,
+    String,
+    Option<browser::Browser>,
+);
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+}
+
+/// Reads the mailbox of the Outlook tab of the browser on `endpoint`, which the user started and
+/// signed in. The runtime must outlive the session, so it is returned with it.
+fn connect(endpoint: &str) -> Result<Connected, String> {
+    let runtime = runtime()?;
     let (mail, address) = runtime.block_on(async {
         let session = Session::connect_with(endpoint, SessionConfig::for_outlook())
             .await
@@ -95,7 +111,16 @@ fn connect(endpoint: &str) -> Result<(tokio::runtime::Runtime, OutlookMail, Stri
         let address = mail.my_address().await.map_err(|error| error.to_string())?;
         Ok::<_, String>((mail, address))
     })?;
-    Ok((runtime, mail, address))
+    Ok((runtime, mail, address, None))
+}
+
+/// Starts a browser of the app's own and signs in through it (see `login`).
+fn connect_managed() -> Result<Connected, String> {
+    let runtime = runtime()?;
+    let browser = login::browser()?;
+    let (mail, address) =
+        runtime.block_on(login::sign_in(&browser, |message| eprintln!("{message}")))?;
+    Ok((runtime, mail, address, Some(browser)))
 }
 
 /// The cache of the mailbox: its file, or memory for `--no-cache`, for `--demo` data and when
@@ -115,8 +140,10 @@ fn open_store(address: &str) -> Store {
     Store::open_in_memory().expect("in-memory cache")
 }
 
-/// `--endpoint URL` reads the mailbox of the Outlook web tab of the browser on that debug
-/// port; without it the window shows demo data. The mailbox is kept in a file of the user's
+/// By default the app starts a headless browser with a profile of its own and, when that profile
+/// has no Outlook sign-in, opens a window for it (`login`). `--endpoint URL` reads the Outlook
+/// web tab of a browser the user started on that debug port instead; `--demo` shows synthetic
+/// data. The mailbox is kept in a file of the user's
 /// data folder, one per account, so a later start resumes the sync; `--cache FILE` picks the
 /// file and `--no-cache` keeps it in memory.
 fn main() {
@@ -126,15 +153,25 @@ fn main() {
     let attachments = Arc::new(Mutex::new(HashMap::new()));
     let found = Arc::new(Mutex::new(None));
     let opened = Arc::new(Mutex::new(None));
-    let (store, wanted) = match option("--endpoint") {
+    // The browser the app started, closed again when the window is.
+    let mut managed = None;
+    let connected = if flag("--demo") {
+        None
+    } else if let Some(endpoint) = option("--endpoint") {
+        Some(connect(&endpoint))
+    } else {
+        Some(connect_managed())
+    };
+    let (store, wanted) = match connected {
         None => {
             let store = Arc::new(Store::open_in_memory().expect("in-memory cache"));
             demo::fill(&store, &bodies);
             demo::attachments(&attachments);
             (store, None)
         }
-        Some(endpoint) => match connect(&endpoint) {
-            Ok((runtime, mail, address)) => {
+        Some(connected) => match connected {
+            Ok((runtime, mail, address, browser)) => {
+                managed = browser;
                 let store = Arc::new(open_store(&address));
                 let wanted = sync::spawn(
                     runtime,
@@ -207,6 +244,12 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
         });
+    if let Some(browser) = managed {
+        // The sync thread's runtime is gone with its thread; a small one closes the browser.
+        if let Ok(runtime) = runtime() {
+            let _ = runtime.block_on(browser.stop());
+        }
+    }
 }
 
 #[cfg(test)]

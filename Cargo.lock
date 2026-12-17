@@ -4932,6 +4932,7 @@ name = "mail-app"
 version = "0.10.1"
 dependencies = [
  "app-base",
+ "browser",
  "chrono",
  "directories",
  "gpui-kit",
