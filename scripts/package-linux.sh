@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds Rusty Outlook for Linux and packs it as dist/rusty-outlook-<version>-linux-<arch>.tar.gz:
-# the binary, a .desktop launcher and install.sh, which copies them under ~/.local.
+# the binary, a .desktop launcher, the icons and install.sh, which copies them under ~/.local.
 #
 #   scripts/package-linux.sh            release build (slow, small and fast binary)
 #   PROFILE=debug scripts/package-linux.sh   debug build, to check the script itself
@@ -26,26 +26,23 @@ rm -rf "dist/${name}" "dist/${name}.tar.gz"
 mkdir -p "$stage"
 cp "$binary" "$stage/rusty-outlook"
 
-cat > "$stage/rusty-outlook.desktop" <<'DESKTOP'
-[Desktop Entry]
-Type=Application
-Name=Rusty Outlook
-Comment=Native Outlook mail, calendar and contacts
-Exec=rusty-outlook
-Terminal=false
-Categories=Network;Email;Office;
-StartupWMClass=rusty-outlook
-DESKTOP
+cp packaging/outlook/rusty-outlook.desktop "$stage/rusty-outlook.desktop"
+cp -r packaging/outlook/hicolor "$stage/hicolor"
 
 cat > "$stage/install.sh" <<'INSTALL'
 #!/usr/bin/env bash
-# Copies the app under ~/.local (no root needed).
+# Copies the app, its launcher and its icons under ~/.local (no root needed).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons"
 install -m 755 "$here/rusty-outlook" "$HOME/.local/bin/rusty-outlook"
-install -m 644 "$here/rusty-outlook.desktop" "$HOME/.local/share/applications/rusty-outlook.desktop"
-echo "Installed. Start it with: rusty-outlook (make sure ~/.local/bin is in PATH)."
+# The launcher names the binary by its full path, so it works without ~/.local/bin in PATH.
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/rusty-outlook|" "$here/rusty-outlook.desktop" \
+  > "$HOME/.local/share/applications/rusty-outlook.desktop"
+cp -r "$here/hicolor" "$HOME/.local/share/icons/"
+command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" || true
+echo "Installed. Open Rusty Outlook from the application menu, or run ~/.local/bin/rusty-outlook."
 INSTALL
 chmod +x "$stage/install.sh"
 

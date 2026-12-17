@@ -60,7 +60,7 @@ pub async fn sign_in(
         .headless()
         .await
         .map_err(|error| format!("cannot start the browser: {error}"))?;
-    say("Looking for your Outlook sign-in…");
+    say("Looking for your Rusty Outlook sign-in…");
     // A page that was just opened needs a moment before its tokens exist.
     for _ in 0..4 {
         if let Some(found) = look().await {
@@ -69,7 +69,7 @@ pub async fn sign_in(
         tokio::time::sleep(POLL).await;
     }
     say(
-        "Sign in to Outlook in the browser window that opened. This window goes on by itself afterwards.",
+        "Sign in to Rusty Outlook in the browser window that opened. This window goes on by itself afterwards.",
     );
     browser
         .login_window()

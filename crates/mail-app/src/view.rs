@@ -1106,7 +1106,7 @@ impl MailView {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Outlook"),
+                            .child("Rusty Outlook"),
                     ),
             );
         // Mail searches its folder, People its contacts; the calendar has no search.
@@ -1864,7 +1864,7 @@ impl MailView {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Sign in to Outlook"),
+                            .child("Sign in to Rusty Outlook"),
                     )
                     .child(
                         div()

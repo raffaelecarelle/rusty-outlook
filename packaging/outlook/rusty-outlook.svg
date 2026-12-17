@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#1a73d0"/>
+  <!-- envelope -->
+  <rect x="40" y="66" width="176" height="124" rx="16" fill="#ffffff"/>
+  <path d="M46 78 L128 140 L210 78" fill="none" stroke="#0b57a8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- rust gear badge -->
+  <circle cx="190" cy="186" r="42" fill="#c8501a" stroke="#ffffff" stroke-width="8"/>
+  <circle cx="190" cy="186" r="25" fill="none" stroke="#ffffff" stroke-width="10" stroke-dasharray="9.8 9.8"/>
+  <circle cx="190" cy="186" r="17" fill="#ffffff"/>
+  <circle cx="190" cy="186" r="8" fill="#c8501a"/>
+</svg>

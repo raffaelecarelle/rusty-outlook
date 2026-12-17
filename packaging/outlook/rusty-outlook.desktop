@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Outlook
+GenericName=Mail and calendar
+Comment=Rusty Outlook: native mail, calendar and contacts
+Exec=rusty-outlook
+Icon=rusty-outlook
+# Matches the window's app id (APP_ID in crates/mail-app/src/main.rs), so docks pair the window
+# with this entry and show its icon.
+StartupWMClass=rusty-outlook
+Terminal=false
+Categories=Office;Email;Calendar;ContactManagement;
+Keywords=Outlook;Mail;Email;Calendar;Contacts;
