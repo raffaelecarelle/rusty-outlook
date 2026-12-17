@@ -8,6 +8,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use graph::{
     CalendarEvent, EventDetail, MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail,
+    Rsvp,
 };
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -43,6 +44,8 @@ pub enum CalendarAnswer {
     Week(DateTime<Utc>, Result<Vec<CalendarEvent>, String>),
     /// One event in full, by id.
     Detail(String, Result<EventDetail, String>),
+    /// The answer to an invitation was sent (or not), for this event id.
+    Responded(String, Rsvp, Result<(), String>),
 }
 
 /// Answers for the Calendar tab, oldest first; the window takes them all at each tick.
@@ -72,6 +75,8 @@ pub enum Request {
     Events(DateTime<Utc>, DateTime<Utc>),
     /// Read this event in full (attendees, body); the answer lands in the `Calendar`.
     EventDetail(String),
+    /// Answer this invitation; the answer lands in the `Calendar` as `Responded`.
+    Respond(String, Rsvp),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -202,6 +207,7 @@ async fn serve(
             (None, None, None, None);
         let mut wanted_events = None;
         let mut wanted_detail = None;
+        let mut wanted_answers = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -218,6 +224,7 @@ async fn serve(
                 Request::Search(query) => wanted_search = Some(query),
                 Request::Events(from, to) => wanted_events = Some((from, to)),
                 Request::EventDetail(id) => wanted_detail = Some(id),
+                Request::Respond(id, answer) => wanted_answers.push((id, answer)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -288,6 +295,15 @@ async fn serve(
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::Week(from, result));
+            }
+        }
+        for (id, answer) in wanted_answers {
+            let result = mail
+                .respond(&id, answer)
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::Responded(id, answer, result));
             }
         }
         if let Some(id) = wanted_detail {

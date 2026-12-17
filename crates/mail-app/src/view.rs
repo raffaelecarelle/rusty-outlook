@@ -22,7 +22,7 @@ use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
 use crate::{attachment, compose};
-use calendar_pane::{CalendarState, DetailState};
+use calendar_pane::{CalendarState, DetailState, RespondState};
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -137,6 +137,7 @@ pub struct MailView {
     /// The event whose detail panel is open (index into `events`) and what it shows.
     selected_event: Option<usize>,
     event_detail: DetailState,
+    respond_state: RespondState,
     /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
     pending: Option<Pending>,
     opening: bool,
@@ -187,6 +188,7 @@ impl MailView {
             calendar_slot: Arc::new(Mutex::new(Vec::new())),
             selected_event: None,
             event_detail: DetailState::Loading,
+            respond_state: RespondState::Idle,
             pending: None,
             opening: false,
             ready_draft: None,
@@ -2383,6 +2385,120 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn answering_an_invitation_asks_the_server_then_rereads_or_drops_the_event(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::Duration;
+        use graph::{CalendarEvent, EventTime, Rsvp};
+
+        use super::calendar_pane::{DetailState, RespondState};
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let monday = view.read_with(cx, |view, _| view.week);
+        let (from, _) = crate::calendar::range(monday);
+        let time = |hours: i64| EventTime {
+            date_time: (from + Duration::hours(hours))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![CalendarEvent {
+                id: "e1".into(),
+                subject: Some("Plan".into()),
+                start: time(10),
+                end: time(11),
+                is_all_day: false,
+                is_cancelled: false,
+                location: None,
+                organizer: None,
+                show_as: None,
+            }]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        while requests.try_recv().is_ok() {}
+
+        // Accept: one request, a second click while it is out sends nothing.
+        view.update(cx, |view, cx| view.respond(Rsvp::Accept, cx));
+        view.update(cx, |view, cx| view.respond(Rsvp::Decline, cx));
+        match requests.try_recv() {
+            Ok(Request::Respond(id, answer)) => {
+                assert_eq!((id.as_str(), answer), ("e1", Rsvp::Accept))
+            }
+            _ => panic!("expected a Respond request"),
+        }
+        assert!(requests.try_recv().is_err());
+        assert!(view.read_with(cx, |view, _| view.respond_state == RespondState::Sending));
+
+        // It worked: the event is read again to show the new answer.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Responded("e1".into(), Rsvp::Accept, Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        match requests.try_recv() {
+            Ok(Request::EventDetail(id)) => assert_eq!(id, "e1"),
+            _ => panic!("expected the event to be read again"),
+        }
+        view.read_with(cx, |view, _| {
+            assert!(view.respond_state == RespondState::Idle);
+            assert!(view.event_detail == DetailState::Loading);
+        });
+
+        // It failed: the reason shows and the buttons work again.
+        view.update(cx, |view, cx| view.respond(Rsvp::Tentative, cx));
+        while requests.try_recv().is_ok() {}
+        calendar.lock().unwrap().push(CalendarAnswer::Responded(
+            "e1".into(),
+            Rsvp::Tentative,
+            Err("busy".into()),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.respond_state,
+            RespondState::Failed(error) if error == "busy"
+        )));
+
+        // A decline that worked closes the panel and reads the week again.
+        view.update(cx, |view, cx| view.respond(Rsvp::Decline, cx));
+        while requests.try_recv().is_ok() {}
+        calendar.lock().unwrap().push(CalendarAnswer::Responded(
+            "e1".into(),
+            Rsvp::Decline,
+            Ok(()),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        match requests.try_recv() {
+            Ok(Request::Events(a, _)) => assert_eq!(a, from),
+            _ => panic!("expected the week to be read again"),
+        }
+        view.read_with(cx, |view, _| {
+            assert!(view.selected_event.is_none());
+            assert!(view.events.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
     fn the_demo_calendar_fills_the_week_without_a_server(cx: &mut TestAppContext) {
         use super::calendar_pane::DetailState;
 
@@ -2411,6 +2527,19 @@ mod tests {
             &view.event_detail,
             DetailState::Ready(_)
         )));
+
+        // An answer shows at once; a decline takes the event out of the week.
+        view.update(cx, |view, cx| view.respond(graph::Rsvp::Tentative, cx));
+        view.read_with(cx, |view, _| match &view.event_detail {
+            DetailState::Ready(detail) => assert_eq!(detail.response, "Tentative"),
+            _ => panic!("expected the detail"),
+        });
+        let before = view.read_with(cx, |view, _| view.events.len());
+        view.update(cx, |view, cx| view.respond(graph::Rsvp::Decline, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.events.len(), before - 1);
+            assert!(view.selected_event.is_none());
+        });
     }
 
     #[gpui_kit::test]

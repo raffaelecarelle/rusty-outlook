@@ -1,7 +1,10 @@
-//! The Outlook calendar, read only, over the Outlook REST API of the mail session.
+//! The Outlook calendar over the Outlook REST API of the mail session: reading, and answering an
+//! invitation.
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use serde::Deserialize;
+use serde_json::json;
+use session::Method;
 
 use crate::error::Result;
 use crate::mail::{API, CALENDAR_SCOPE, MailAddress, MailBody, MailRecipient, OutlookMail, encode};
@@ -107,6 +110,33 @@ pub struct EventDetail {
     pub is_organizer: Option<bool>,
 }
 
+/// How the mailbox owner answers an invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rsvp {
+    Accept,
+    Tentative,
+    Decline,
+}
+
+impl Rsvp {
+    fn action(self) -> &'static str {
+        match self {
+            Rsvp::Accept => "accept",
+            Rsvp::Tentative => "tentativelyaccept",
+            Rsvp::Decline => "decline",
+        }
+    }
+}
+
+pub(crate) fn respond_url(id: &str, answer: Rsvp) -> String {
+    format!("{}/{}", event_url(id), answer.action())
+}
+
+/// The organizer is told (`SendResponse`), as Outlook does by default; no comment is added.
+pub(crate) fn respond_body() -> serde_json::Value {
+    json!({ "Comment": "", "SendResponse": true })
+}
+
 pub(crate) fn event_url(id: &str) -> String {
     format!("{API}/me/events/{}", encode(id))
 }
@@ -122,6 +152,22 @@ pub(crate) fn calendar_view_url(from: DateTime<Utc>, to: DateTime<Utc>) -> Strin
 }
 
 impl OutlookMail {
+    /// Answers an invitation; the server tells the organizer. A declined event leaves the
+    /// calendar, an accepted or tentative one stays.
+    pub async fn respond(&self, id: &str, answer: Rsvp) -> Result<()> {
+        let url = respond_url(id, answer);
+        crate::mail::ensure_outlook_url(&url)?;
+        self.session
+            .request(
+                Method::Post,
+                &url,
+                &session::Scope::new("https://outlook.office.com", CALENDAR_SCOPE),
+                Some(respond_body()),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// One event with its attendees and body.
     pub async fn event(&self, id: &str) -> Result<EventDetail> {
         let url = event_url(id);
@@ -224,6 +270,25 @@ mod tests {
         );
         assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
         assert!(crate::mail::ensure_outlook_url(&url).is_ok());
+    }
+
+    #[test]
+    fn an_answer_posts_to_the_action_of_its_event_and_tells_the_organizer() {
+        for (answer, action) in [
+            (Rsvp::Accept, "accept"),
+            (Rsvp::Tentative, "tentativelyaccept"),
+            (Rsvp::Decline, "decline"),
+        ] {
+            let url = respond_url("AAMk/x=", answer);
+            assert!(url.ends_with(&format!("/{action}")), "{url}");
+            assert!(
+                url.starts_with("https://outlook.office.com/api/v2.0/me/events/AAMk"),
+                "{url}"
+            );
+            assert!(!url.contains("AAMk/x="), "the id is encoded: {url}");
+            assert!(crate::mail::ensure_outlook_url(&url).is_ok());
+        }
+        assert_eq!(respond_body(), json!({"Comment": "", "SendResponse": true}));
     }
 
     #[test]

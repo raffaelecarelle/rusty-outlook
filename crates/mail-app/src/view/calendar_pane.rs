@@ -4,6 +4,8 @@ use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::*;
 use crate::calendar::{self, Detail, Event, ShowAs};
+use graph::Rsvp;
+
 use crate::sync::CalendarAnswer;
 
 /// The grid shows these hours; events outside them are cut at its edges.
@@ -32,6 +34,14 @@ pub enum CalendarState {
 pub enum DetailState {
     Loading,
     Ready(Detail),
+    Failed(String),
+}
+
+/// Where the answer to an invitation stands.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RespondState {
+    Idle,
+    Sending,
     Failed(String),
 }
 
@@ -72,11 +82,17 @@ impl MailView {
     /// Shows the week of `monday` and asks for its events.
     pub(super) fn show_week(&mut self, monday: NaiveDate, cx: &mut Context<Self>) {
         self.week = monday;
-        self.events.clear();
         self.selected_event = None;
+        self.load_week();
+        cx.notify();
+    }
+
+    /// Asks for the events of the week on show (or fills it, in demo mode).
+    fn load_week(&mut self) {
+        self.events.clear();
         match &self.wanted {
             Some(wanted) => {
-                let (from, to) = calendar::range(monday);
+                let (from, to) = calendar::range(self.week);
                 if let Ok(mut slot) = self.calendar_slot.lock() {
                     slot.clear();
                 }
@@ -86,11 +102,10 @@ impl MailView {
             }
             // Demo mode has no server: the week gets synthetic events.
             None => {
-                self.events = crate::demo::events(monday);
+                self.events = crate::demo::events(self.week);
                 self.calendar_state = CalendarState::Ready;
             }
         }
-        cx.notify();
     }
 
     pub(super) fn open_calendar(&mut self, cx: &mut Context<Self>) {
@@ -138,10 +153,74 @@ impl MailView {
                     };
                     changed = true;
                 }
+                CalendarAnswer::Responded(id, answer, result)
+                    if self
+                        .selected_event
+                        .and_then(|index| self.events.get(index))
+                        .is_some_and(|event| event.id == id) =>
+                {
+                    match result {
+                        // A declined event leaves the calendar: read the week again.
+                        Ok(()) if answer == Rsvp::Decline => {
+                            self.respond_state = RespondState::Idle;
+                            self.selected_event = None;
+                            self.calendar_state = CalendarState::Loading;
+                            self.load_week();
+                        }
+                        // Otherwise read the event again to show the new answer.
+                        Ok(()) => {
+                            self.respond_state = RespondState::Idle;
+                            self.event_detail = DetailState::Loading;
+                            if let Some(wanted) = &self.wanted {
+                                let _ = wanted.send(Request::EventDetail(id));
+                            }
+                        }
+                        Err(error) => self.respond_state = RespondState::Failed(error),
+                    }
+                    changed = true;
+                }
                 _ => {}
             }
         }
         changed
+    }
+
+    /// Answers the invitation on show; the organizer is told by the server.
+    pub(super) fn respond(&mut self, answer: Rsvp, cx: &mut Context<Self>) {
+        let Some(event) = self
+            .selected_event
+            .and_then(|index| self.events.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.respond_state == RespondState::Sending {
+            return;
+        }
+        match &self.wanted {
+            Some(wanted) => {
+                if wanted.send(Request::Respond(event.id, answer)).is_ok() {
+                    self.respond_state = RespondState::Sending;
+                }
+            }
+            // Demo mode has no server: the answer shows at once, a decline removes the event.
+            None => match answer {
+                Rsvp::Decline => {
+                    self.events.retain(|other| other.id != event.id);
+                    self.selected_event = None;
+                }
+                _ => {
+                    if let DetailState::Ready(detail) = &mut self.event_detail {
+                        detail.response = if answer == Rsvp::Accept {
+                            "Accepted"
+                        } else {
+                            "Tentative"
+                        };
+                    }
+                }
+            },
+        }
+        cx.notify();
     }
 
     /// Opens the detail panel of `events[index]` and asks for the event in full.
@@ -150,6 +229,7 @@ impl MailView {
             return;
         };
         self.selected_event = Some(index);
+        self.respond_state = RespondState::Idle;
         match &self.wanted {
             Some(wanted) => {
                 self.event_detail = DetailState::Loading;
@@ -525,6 +605,50 @@ impl MailView {
                         content.child(row("Organizer", detail.organizer.clone()))
                     })
                     .child(row("Your response", detail.response.to_owned()));
+                if detail.can_respond {
+                    let sending = self.respond_state == RespondState::Sending;
+                    let button = |label: &'static str, answer: Rsvp, word: &'static str| {
+                        let current = detail.response == word;
+                        h_flex()
+                            .id(label)
+                            .h(px(30.))
+                            .px(px(12.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .when(current, |button| {
+                                button
+                                    .bg(theme::color(BLUE_FILL))
+                                    .border_color(theme::color(BLUE_FILL))
+                                    .text_color(white())
+                            })
+                            .when(!current, |button| {
+                                button.hover(|button| button.bg(theme::row_hover()))
+                            })
+                            .when(sending, |button| button.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, _, cx| this.respond(answer, cx)))
+                            .child(label)
+                    };
+                    content = content.child(
+                        h_flex()
+                            .mt(px(4.))
+                            .gap(px(8.))
+                            .child(button("Accept", Rsvp::Accept, "Accepted"))
+                            .child(button("Tentative", Rsvp::Tentative, "Tentative"))
+                            .child(button("Decline", Rsvp::Decline, "Declined")),
+                    );
+                    if let RespondState::Failed(error) = &self.respond_state {
+                        content = content.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::color(0xd13438))
+                                .child(format!("Could not send the answer: {error}")),
+                        );
+                    }
+                }
                 if let Some(link) = detail.link.clone() {
                     content = content.child(
                         h_flex()
@@ -650,6 +774,7 @@ impl MailView {
                                     .hover(|button| button.bg(theme::row_hover()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.selected_event = None;
+                                        this.respond_state = RespondState::Idle;
                                         cx.notify();
                                     }))
                                     .child(ic(IconName::X, 14., theme::text_muted())),

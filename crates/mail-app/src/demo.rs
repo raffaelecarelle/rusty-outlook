@@ -204,7 +204,7 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
     };
     Detail {
         organizer: "Ann Example".into(),
-        response: "Accepted",
+        response: "No response",
         attendees: vec![
             invitee("Ann Example", "Organizer", false),
             invitee("Bob Sample", "Accepted", false),
@@ -216,6 +216,7 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
             "This is demo text for \"{}\".\n\nAgenda\n- Status\n- Open questions\n- Next steps",
             event.title
         ),
+        can_respond: true,
         link: (event.location == "Teams")
             .then(|| "https://teams.microsoft.com/l/meetup-join/demo".to_owned()),
     }

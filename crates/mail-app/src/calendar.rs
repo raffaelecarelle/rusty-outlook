@@ -81,6 +81,8 @@ pub struct Detail {
     pub body: String,
     /// The link that joins the online meeting, when the text holds one.
     pub link: Option<String>,
+    /// An invitation from someone else: the owner can accept, try or decline it.
+    pub can_respond: bool,
 }
 
 /// Longest body shown; the rest is cut.
@@ -140,6 +142,7 @@ impl Detail {
                 .collect(),
             body: text.trim().chars().take(BODY_LIMIT).collect(),
             link: meeting_link(raw),
+            can_respond: event.is_organizer != Some(true),
         }
     }
 }
