@@ -48,6 +48,10 @@ enum Command {
     /// 03:00 UTC for 15 minutes, reads it back, deletes it and checks it is gone. Changes the
     /// calendar for a moment. Prints booleans only.
     CalendarCreateCheck,
+    /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
+    /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
+    /// status codes, never names or addresses.
+    CalendarList,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -81,6 +85,9 @@ enum Command {
         /// Follow the delta or next link this many more times, printing item counts only.
         #[arg(long, default_value_t = 0)]
         follow: usize,
+        /// Token scope to ask for, e.g. Calendars.ReadWrite.
+        #[arg(long, default_value = "Mail.ReadWrite")]
+        scope: String,
     },
     /// Outlook: size of the first inbox page (counts only, no subjects).
     MailInbox,
@@ -117,6 +124,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::CalendarEvents
             | Command::CalendarRespondCheck
             | Command::CalendarCreateCheck
+            | Command::CalendarList
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -139,6 +147,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::CalendarEvents
         | Command::CalendarRespondCheck
         | Command::CalendarCreateCheck
+        | Command::CalendarList
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -203,13 +212,14 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             path,
             prefer,
             follow,
+            scope,
         } => {
             let mut request =
                 session::Request::get(format!("https://outlook.office.com/api/v2.0{path}"));
             if let Some(prefer) = &prefer {
                 request.headers.push(("Prefer".to_owned(), prefer.clone()));
             }
-            let scope = session::Scope::new("https://outlook.office.com", "Mail.ReadWrite");
+            let scope = session::Scope::new("https://outlook.office.com", scope);
             let answer = session.send(request, &scope).await?;
             let keys = |value: &serde_json::Value| {
                 value
@@ -507,6 +517,153 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             println!("with a body: {with_body}");
             println!("with a meeting link in the body: {with_link}");
             println!("with the owner's answer: {with_answer}");
+        }
+        Command::CalendarList => {
+            use serde_json::Value;
+
+            let scope = session::Scope::new("https://outlook.office.com", "Calendars.ReadWrite");
+            let get = |path: String| {
+                let session = &session;
+                let scope = &scope;
+                async move {
+                    let url = format!("https://outlook.office.com/api/v2.0{path}");
+                    session
+                        .send(session::Request::get(url), scope)
+                        .await
+                        .map(|answer| answer.body)
+                        .map_err(|error| error.to_string())
+                }
+            };
+            let me = get("/me".into()).await.unwrap_or(Value::Null);
+            let mine = me["EmailAddress"].as_str().unwrap_or("").to_lowercase();
+            let groups = get("/me/calendargroups".into())
+                .await
+                .unwrap_or(Value::Null);
+            let group_names: std::collections::HashMap<String, String> = groups["value"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|group| {
+                    let name = group["Name"].as_str().unwrap_or("").to_owned();
+                    let known = ["My Calendars", "Other Calendars", "People's Calendars"];
+                    let shown = if known.contains(&name.as_str()) {
+                        name
+                    } else {
+                        "(custom name)".into()
+                    };
+                    (group["Id"].as_str().unwrap_or("").to_owned(), shown)
+                })
+                .collect();
+            {
+                let catalog = graph::OutlookMail::new(session.clone()).calendars().await?;
+                for (index, calendar) in catalog.calendars.iter().enumerate() {
+                    println!(
+                        "catalog {index}: default {}; mine {}; can edit {}; colour {:?}",
+                        calendar.is_default, calendar.mine, calendar.can_edit, calendar.color
+                    );
+                }
+                println!("catalog groups: {}", catalog.groups.len());
+            }
+            let calendars = get("/me/calendars".into()).await?;
+            let list = calendars["value"].as_array().cloned().unwrap_or_default();
+            println!("calendars: {}", list.len());
+            for calendar in &list {
+                let group = calendar["CalendarGroupId"].as_str().unwrap_or("");
+                let owner = calendar["Owner"]["Address"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase();
+                println!(
+                    "- group {:?}; default {}; owner is me {}; can edit {}; can share {}; removable {}; hex colour {}",
+                    group_names.get(group).map(String::as_str).unwrap_or("?"),
+                    calendar["IsDefaultCalendar"],
+                    !mine.is_empty() && owner == mine,
+                    calendar["CanEdit"],
+                    calendar["CanShare"],
+                    calendar["IsRemovable"],
+                    calendar["HexColor"].as_str().is_some_and(|c| !c.is_empty()),
+                );
+            }
+            // Events of a calendar that is not the default one.
+            if let Some(other) = list
+                .iter()
+                .find(|c| c["IsDefaultCalendar"] != Value::Bool(true))
+            {
+                let id = other["Id"].as_str().unwrap_or("");
+                let path = format!(
+                    "/me/calendars/{}/calendarview?startDateTime=2026-12-01T00:00:00Z&endDateTime=2027-01-31T00:00:00Z&$top=50",
+                    id.replace('/', "%2F").replace('=', "%3D")
+                );
+                match get(path).await {
+                    Ok(body) => println!(
+                        "events of a non-default calendar, 2 months: {}",
+                        body["value"].as_array().map_or(0, Vec::len)
+                    ),
+                    Err(error) => println!(
+                        "events of a non-default calendar: {}",
+                        error.split(" (http").next().unwrap_or("")
+                    ),
+                }
+            }
+            let joined = get("/me/joinedgroups".into()).await?;
+            let joined = joined["value"].as_array().cloned().unwrap_or_default();
+            println!("joined groups: {}", joined.len());
+            println!(
+                "favourite: {}; public: {}; private: {}",
+                joined
+                    .iter()
+                    .filter(|g| g["IsFavorite"] == Value::Bool(true))
+                    .count(),
+                joined
+                    .iter()
+                    .filter(|g| g["AccessType"].as_str() == Some("Public"))
+                    .count(),
+                joined
+                    .iter()
+                    .filter(|g| g["AccessType"].as_str() == Some("Private"))
+                    .count(),
+            );
+            for (index, group) in joined.iter().enumerate() {
+                let id = group["Id"].as_str().unwrap_or("");
+                let window =
+                    "startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-12-31T00:00:00Z&$top=100";
+                match get(format!("/groups/{id}/calendar/calendarview?{window}")).await {
+                    Ok(body) => println!(
+                        "group {index}: events in 2026-2027: {}",
+                        body["value"].as_array().map_or(0, Vec::len)
+                    ),
+                    Err(error) => println!(
+                        "group {index}: {}",
+                        error.split(" (http").next().unwrap_or("")
+                    ),
+                }
+            }
+            if let Some(group) = joined.first() {
+                let id = group["Id"].as_str().unwrap_or("");
+                let window =
+                    "startDateTime=2026-12-01T00:00:00Z&endDateTime=2027-01-31T00:00:00Z&$top=50";
+                for path in [
+                    format!("/groups/{id}/calendar"),
+                    format!("/groups/{id}/calendarview?{window}"),
+                    format!("/groups/{id}/calendar/calendarview?{window}"),
+                    format!("/Groups('{id}')/Calendar/CalendarView?{window}"),
+                    format!("/Groups('{id}')/Events?$top=5"),
+                ] {
+                    let label = path.replace(id, "<group>");
+                    let label = label.split('?').next().unwrap_or("").to_owned();
+                    match get(path).await {
+                        Ok(body) => println!(
+                            "{label}: ok, items {}",
+                            body["value"]
+                                .as_array()
+                                .map_or_else(|| "n/a".to_owned(), |v| v.len().to_string())
+                        ),
+                        Err(error) => {
+                            println!("{label}: {}", error.split(" (http").next().unwrap_or(""))
+                        }
+                    }
+                }
+            }
         }
         Command::CalendarCreateCheck => {
             use chrono::{Datelike, Duration, TimeZone};

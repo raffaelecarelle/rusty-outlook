@@ -22,7 +22,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
-use crate::{attachment, compose};
+use crate::{attachment, calendar, compose};
 use calendar_pane::{CalendarState, DetailState, RespondState};
 
 /// Messages read from the cache at first and added by each "Show more".
@@ -139,6 +139,10 @@ pub struct MailView {
     selected_event: Option<usize>,
     event_detail: DetailState,
     respond_state: RespondState,
+    /// The calendars to pick from, and which of them show.
+    calendars: Vec<calendar::Entry>,
+    /// How many calendars of the week on show could not be read.
+    calendar_failed: usize,
     /// The new event being written, when the form is open.
     event_form: Option<event_form::EventForm>,
     /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
@@ -192,6 +196,8 @@ impl MailView {
             selected_event: None,
             event_detail: DetailState::Loading,
             respond_state: RespondState::Idle,
+            calendars: calendar::placeholder(),
+            calendar_failed: 0,
             event_form: None,
             pending: None,
             opening: false,
@@ -2199,8 +2205,9 @@ mod tests {
         view.update(cx, |view, cx| view.open_calendar(cx));
         let monday = view.read_with(cx, |view, _| view.week);
         let (from, to) = crate::calendar::range(monday);
+        assert!(matches!(requests.try_recv(), Ok(Request::Calendars)));
         match requests.try_recv() {
-            Ok(Request::Events(a, b)) => assert_eq!((a, b), (from, to)),
+            Ok(Request::Events(a, b, _)) => assert_eq!((a, b), (from, to)),
             _ => panic!("expected an Events request"),
         }
         assert!(view.read_with(cx, |view, _| view.calendar_state
@@ -2214,7 +2221,7 @@ mod tests {
         });
         let (next_from, _) = crate::calendar::range(monday + Duration::days(7));
         match requests.try_recv() {
-            Ok(Request::Events(a, _)) => assert_eq!(a, next_from),
+            Ok(Request::Events(a, _, _)) => assert_eq!(a, next_from),
             _ => panic!("expected an Events request for the next week"),
         }
 
@@ -2239,6 +2246,7 @@ mod tests {
             location: None,
             organizer: None,
             show_as: None,
+            calendar: 0,
         };
         calendar
             .lock()
@@ -2329,6 +2337,7 @@ mod tests {
             location: None,
             organizer: None,
             show_as: None,
+            calendar: 0,
         };
         let detail = |id: &str, body: &str| -> EventDetail {
             serde_json::from_value(serde_json::json!({
@@ -2436,6 +2445,7 @@ mod tests {
                 location: None,
                 organizer: None,
                 show_as: None,
+                calendar: 0,
             }]),
         ));
         view.update(cx, |view, cx| view.tick(false, cx));
@@ -2493,7 +2503,7 @@ mod tests {
         ));
         view.update(cx, |view, cx| view.tick(false, cx));
         match requests.try_recv() {
-            Ok(Request::Events(a, _)) => assert_eq!(a, from),
+            Ok(Request::Events(a, _, _)) => assert_eq!(a, from),
             _ => panic!("expected the week to be read again"),
         }
         view.read_with(cx, |view, _| {
@@ -2598,7 +2608,7 @@ mod tests {
             assert_eq!(view.week, monday);
         });
         match requests.try_recv() {
-            Ok(Request::Events(from, _)) => assert_eq!(from, crate::calendar::range(monday).0),
+            Ok(Request::Events(from, _, _)) => assert_eq!(from, crate::calendar::range(monday).0),
             _ => panic!("expected the week to be read again"),
         }
     }
@@ -2635,6 +2645,185 @@ mod tests {
             assert_eq!(view.events.len(), before + 1);
             assert!(view.events.iter().any(|event| event.title == "Demo plan"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_calendar_list_is_asked_for_and_a_pick_reads_the_week_again_from_the_picked_calendars(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::Duration;
+        use graph::{CalendarCatalog, CalendarEvent, CalendarInfo, CalendarSource, EventTime};
+
+        use super::calendar_pane::CalendarState;
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        // The list is asked for, then the week of the default calendar only.
+        assert!(matches!(requests.try_recv(), Ok(Request::Calendars)));
+        match requests.try_recv() {
+            Ok(Request::Events(_, _, sources)) => {
+                assert_eq!(sources, [(0, CalendarSource::Default)])
+            }
+            _ => panic!("expected an Events request"),
+        }
+
+        // The list arrives: own, shared and a group; only the default is ticked.
+        let info = |id: &str, default: bool, mine: bool| CalendarInfo {
+            id: id.into(),
+            name: id.into(),
+            color: None,
+            can_edit: mine,
+            is_default: default,
+            mine,
+        };
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::List(Ok(CalendarCatalog {
+                calendars: vec![info("shared", false, false), info("main", true, true)],
+                groups: vec![graph::GroupInfo {
+                    id: "g".into(),
+                    name: "Team".into(),
+                }],
+            })));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let names: Vec<&str> = view.calendars.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["main", "shared", "Team"]);
+            assert_eq!(view.calendars.iter().filter(|e| e.checked).count(), 1);
+        });
+
+        // Ticking the group reads the week again from the default calendar and the group.
+        view.update(cx, |view, cx| view.toggle_calendar(2, cx));
+        match requests.try_recv() {
+            Ok(Request::Events(_, _, sources)) => assert_eq!(
+                sources,
+                [
+                    (0, CalendarSource::Default),
+                    (2, CalendarSource::Group("g".into()))
+                ]
+            ),
+            _ => panic!("expected the week to be read again"),
+        }
+
+        // Events come back tagged with their calendar and are shown in time order; one calendar
+        // that could not be read is said, and the rest still shows.
+        let (from, _) = crate::calendar::range(view.read_with(cx, |view, _| view.week));
+        let event = |id: &str, hours: i64, calendar: usize| CalendarEvent {
+            id: id.into(),
+            subject: Some(id.into()),
+            start: EventTime {
+                date_time: (from + Duration::hours(hours))
+                    .format("%Y-%m-%dT%H:%M:%S.0000000")
+                    .to_string(),
+                time_zone: "UTC".into(),
+            },
+            end: EventTime {
+                date_time: (from + Duration::hours(hours + 1))
+                    .format("%Y-%m-%dT%H:%M:%S.0000000")
+                    .to_string(),
+                time_zone: "UTC".into(),
+            },
+            is_all_day: false,
+            is_cancelled: false,
+            location: None,
+            organizer: None,
+            show_as: None,
+            calendar,
+        };
+        {
+            let mut slot = calendar.lock().unwrap();
+            slot.push(CalendarAnswer::SourceFailed(1));
+            slot.push(CalendarAnswer::Week(
+                from,
+                Ok(vec![event("late", 12, 2), event("early", 9, 0)]),
+            ));
+        }
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let shown: Vec<(&str, usize)> = view
+                .events
+                .iter()
+                .map(|e| (e.title.as_str(), e.calendar))
+                .collect();
+            assert_eq!(shown, [("early", 0), ("late", 2)]);
+            assert_eq!(view.calendar_failed, 1);
+            assert!(view.calendar_state == CalendarState::Ready);
+        });
+
+        // The week is read again while an event is open: the event stays the one open, even
+        // when the new list puts it somewhere else.
+        view.update(cx, |view, cx| view.select_event(1, cx));
+        let open = view.read_with(cx, |view, _| view.events[1].id.clone());
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![
+                event("first", 8, 0),
+                event("late", 12, 2),
+                event("early", 9, 0),
+            ]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            let index = view.selected_event.expect("the open event stays open");
+            assert_eq!(view.events[index].id, open);
+        });
+
+        // Hiding every calendar shows an empty week without asking the server.
+        view.update(cx, |view, cx| view.toggle_calendar(0, cx));
+        while requests.try_recv().is_ok() {}
+        view.update(cx, |view, cx| view.toggle_calendar(2, cx));
+        assert!(requests.try_recv().is_err());
+        view.read_with(cx, |view, _| {
+            assert!(view.events.is_empty());
+            assert!(view.calendar_state == CalendarState::Ready);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_demo_lists_calendars_and_ticking_one_adds_its_events(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let (calendars, before) =
+            view.read_with(cx, |view, _| (view.calendars.len(), view.events.len()));
+        assert_eq!(calendars, 5);
+        view.update(cx, |view, cx| view.toggle_calendar(3, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.events.len(), before + 1);
+            assert!(view.events.iter().any(|event| event.calendar == 3));
+        });
+        view.update(cx, |view, cx| view.toggle_calendar(3, cx));
+        assert_eq!(view.read_with(cx, |view, _| view.events.len()), before);
     }
 
     #[gpui_kit::test]

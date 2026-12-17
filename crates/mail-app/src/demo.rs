@@ -115,6 +115,7 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
         all_day: false,
         location: location.into(),
         show_as,
+        calendar: 0,
     };
     vec![
         timed(
@@ -189,8 +190,65 @@ pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
             all_day: true,
             location: String::new(),
             show_as: ShowAs::Oof,
+            calendar: 0,
         },
     ]
+}
+
+/// The calendars of the demo mailbox: two of its own, one shared and two groups.
+pub fn catalog() -> graph::CalendarCatalog {
+    let info = |id: &str, name: &str, default, mine, color: &str| graph::CalendarInfo {
+        id: id.into(),
+        name: name.into(),
+        color: Some(color.into()),
+        can_edit: mine,
+        is_default: default,
+        mine,
+    };
+    let group = |id: &str, name: &str| graph::GroupInfo {
+        id: id.into(),
+        name: name.into(),
+    };
+    graph::CalendarCatalog {
+        calendars: vec![
+            info("demo-cal-0", "Calendar", true, true, "#479ef5"),
+            info("demo-cal-1", "Family", false, true, "#e08a00"),
+            info("demo-cal-2", "Ann Example", false, false, "#6bb700"),
+        ],
+        groups: vec![
+            group("demo-group-1", "Product team"),
+            group("demo-group-2", "Company events"),
+        ],
+    }
+}
+
+/// A few synthetic events of calendar `calendar` (not the first) for the week of `monday`.
+pub fn events_of(monday: chrono::NaiveDate, calendar: usize) -> Vec<crate::calendar::Event> {
+    use chrono::Duration;
+
+    use crate::calendar::{Event, ShowAs};
+
+    let at = |day: i64, hour: u32| {
+        (monday + Duration::days(day))
+            .and_hms_opt(hour, 0, 0)
+            .unwrap_or_default()
+    };
+    let (title, day, hour, length) = match calendar {
+        1 => ("Dentist", 1, 16, 1),
+        2 => ("Ann: out of office", 2, 9, 4),
+        3 => ("Product sync", 3, 11, 1),
+        _ => ("All hands", 0, 14, 2),
+    };
+    vec![Event {
+        id: format!("demo-event-{calendar}-{title}"),
+        title: title.into(),
+        start: at(day, hour),
+        end: at(day, hour + length),
+        all_day: false,
+        location: String::new(),
+        show_as: ShowAs::Busy,
+        calendar,
+    }]
 }
 
 /// A synthetic detail for a demo event.

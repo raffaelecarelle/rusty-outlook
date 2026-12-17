@@ -3,7 +3,7 @@
 use chrono::{Datelike, Duration, Local, NaiveDate};
 
 use super::*;
-use crate::calendar::{self, Detail, Event, ShowAs};
+use crate::calendar::{self, Detail, Event, Kind, ShowAs};
 use graph::Rsvp;
 
 use crate::sync::CalendarAnswer;
@@ -16,6 +16,8 @@ const HOUR_HEIGHT: f32 = 52.;
 const GUTTER: f32 = 56.;
 /// Smallest height of an event block, so a short one stays readable.
 const MIN_BLOCK: f32 = 20.;
+/// Tallest the all-day rows grow before they scroll: five rows.
+const ALL_DAY_MAX: f32 = 124.;
 pub(super) const PANEL_WIDTH: f32 = 380.;
 /// Attendees listed in the panel; the rest is counted.
 const ATTENDEES_SHOWN: usize = 12;
@@ -90,27 +92,51 @@ impl MailView {
     /// Asks for the events of the week on show (or fills it, in demo mode).
     pub(super) fn load_week(&mut self) {
         self.events.clear();
+        self.calendar_failed = 0;
+        let sources = calendar::sources(&self.calendars);
         match &self.wanted {
+            // Nothing is shown: nothing to read.
+            Some(_) if sources.is_empty() => self.calendar_state = CalendarState::Ready,
             Some(wanted) => {
                 let (from, to) = calendar::range(self.week);
-                if let Ok(mut slot) = self.calendar_slot.lock() {
-                    slot.clear();
-                }
-                if wanted.send(Request::Events(from, to)).is_ok() {
+                if wanted.send(Request::Events(from, to, sources)).is_ok() {
                     self.calendar_state = CalendarState::Loading;
                 }
             }
             // Demo mode has no server: the week gets synthetic events.
             None => {
-                self.events = crate::demo::events(self.week);
+                for (index, _) in sources {
+                    self.events.extend(if index == 0 {
+                        crate::demo::events(self.week)
+                    } else {
+                        crate::demo::events_of(self.week, index)
+                    });
+                }
                 self.calendar_state = CalendarState::Ready;
             }
         }
     }
 
+    /// Shows or hides the events of one calendar of the list.
+    pub(super) fn toggle_calendar(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.calendars.get_mut(index) else {
+            return;
+        };
+        entry.checked = !entry.checked;
+        self.selected_event = None;
+        self.load_week();
+        cx.notify();
+    }
+
     pub(super) fn open_calendar(&mut self, cx: &mut Context<Self>) {
         self.section = Section::Calendar;
         if self.calendar_state == CalendarState::Idle {
+            match &self.wanted {
+                Some(wanted) => {
+                    let _ = wanted.send(Request::Calendars);
+                }
+                None => self.calendars = calendar::entries(&crate::demo::catalog()),
+            }
             self.show_week(calendar::monday_of(Local::now().date_naive()), cx);
         }
         cx.notify();
@@ -127,13 +153,19 @@ impl MailView {
         for answer in answers {
             match answer {
                 // An answer for another week (the user moved on) is dropped.
-                CalendarAnswer::Week(from, result)
-                    if self.calendar_state == CalendarState::Loading
-                        && from == calendar::range(self.week).0 =>
-                {
+                // The last answer for the week wins: a pick made meanwhile asks again.
+                CalendarAnswer::Week(from, result) if from == calendar::range(self.week).0 => {
                     match result {
                         Ok(events) => {
+                            // The event that is open stays open, wherever the new list puts it.
+                            let open = self
+                                .selected_event
+                                .and_then(|index| self.events.get(index))
+                                .map(|event| event.id.clone());
                             self.events = events.iter().filter_map(Event::from_server).collect();
+                            self.events.sort_by_key(|event| (event.start, event.end));
+                            self.selected_event = open
+                                .and_then(|id| self.events.iter().position(|event| event.id == id));
                             self.calendar_state = CalendarState::Ready;
                         }
                         Err(error) => self.calendar_state = CalendarState::Failed(error),
@@ -177,6 +209,17 @@ impl MailView {
                         }
                         Err(error) => self.respond_state = RespondState::Failed(error),
                     }
+                    changed = true;
+                }
+                CalendarAnswer::List(Ok(catalog)) => {
+                    // The default calendar stays first, so the events already read keep theirs.
+                    self.calendars = calendar::entries(&catalog);
+                    changed = true;
+                }
+                // The week still shows its default calendar when the list cannot be read.
+                CalendarAnswer::List(Err(_)) => {}
+                CalendarAnswer::SourceFailed(_) => {
+                    self.calendar_failed += 1;
                     changed = true;
                 }
                 CalendarAnswer::Created(result) => {
@@ -264,6 +307,10 @@ impl MailView {
         let status = match &self.calendar_state {
             CalendarState::Loading => "Loading…".to_owned(),
             CalendarState::Failed(error) => format!("Could not read the calendar: {error}"),
+            _ if self.calendar_failed == 1 => "One calendar could not be read".to_owned(),
+            _ if self.calendar_failed > 1 => {
+                format!("{} calendars could not be read", self.calendar_failed)
+            }
             _ => String::new(),
         };
         let toolbar = h_flex()
@@ -376,13 +423,19 @@ impl MailView {
 
         // All-day events: one row each, over the days they cover.
         let spans = calendar::spans(&self.events, monday);
+        // ponytail: more than five all-day rows scroll inside their own area.
         let all_day = v_flex()
+            .id("calendar-allday")
             .flex_none()
+            .max_h(px(ALL_DAY_MAX))
+            .overflow_y_scrollbar()
             .when(!spans.is_empty(), |rows| rows.pb(px(4.)))
             .children(spans.iter().map(|span| {
                 let event = &self.events[span.event];
                 let (fill, edge) = event_colors(event.show_as);
+                let edge = self.calendar_edge(event, edge);
                 h_flex()
+                    .flex_none()
                     .h(px(22.))
                     .mt(px(2.))
                     .child(div().w(px(GUTTER)).flex_none())
@@ -478,6 +531,7 @@ impl MailView {
                             }
                             let event = &self.events[block.event];
                             let (fill, edge) = event_colors(event.show_as);
+                            let edge = self.calendar_edge(event, edge);
                             let top = top_of(block.from);
                             let block_height = (top_of(block.to) - top).max(MIN_BLOCK);
                             let detail = if event.location.is_empty() {
@@ -568,20 +622,109 @@ impl MailView {
                 .and_then(|index| self.events.get(index))
                 .map(|event| self.event_panel(event, cx))
         });
-        div()
-            .relative()
+        h_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(main)
-            .children(panel)
+            .child(self.calendar_list(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(main)
+                    .children(panel),
+            )
             .into_any_element()
+    }
+
+    /// The left edge of an event: its calendar's colour when events of several calendars show,
+    /// else the colour of its state.
+    fn calendar_edge(&self, event: &Event, edge: u32) -> u32 {
+        if self.calendars.iter().filter(|entry| entry.checked).count() > 1 {
+            self.calendars
+                .get(event.calendar)
+                .map_or(edge, |entry| entry.color)
+        } else {
+            edge
+        }
+    }
+
+    /// The calendars to pick from, in three sections; a ticked one shows its events.
+    fn calendar_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex()
+            .id("calendar-list")
+            .w(px(208.))
+            .flex_none()
+            .h_full()
+            .pt(px(44.))
+            .pb(px(8.))
+            .pl(px(8.))
+            .pr(px(4.))
+            .gap(px(2.))
+            .overflow_y_scrollbar();
+        for section in [Kind::Mine, Kind::Shared, Kind::Organization] {
+            let rows: Vec<usize> = (0..self.calendars.len())
+                .filter(|index| self.calendars[*index].section == section)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            list = list.child(
+                div()
+                    .mt(px(8.))
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child(section.title()),
+            );
+            for index in rows {
+                let entry = &self.calendars[index];
+                let color = theme::color(entry.color);
+                list = list.child(
+                    h_flex()
+                        .id(format!("calendar-entry-{index}"))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|row| row.bg(theme::row_hover()))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_calendar(index, cx)),
+                        )
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(color)
+                                .when(entry.checked, |square| square.bg(color)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .when(!entry.checked, |name| name.text_color(theme::text_muted()))
+                                .child(entry.name.clone()),
+                        ),
+                );
+            }
+        }
+        list
     }
 
     /// The panel of one event over the right of the week: what the list knows at once, the rest
     /// when the event in full arrives.
     fn event_panel(&self, event: &Event, cx: &mut Context<Self>) -> Div {
         let (_, edge) = event_colors(event.show_as);
+        let edge = self.calendar_edge(event, edge);
         let row = |label: &'static str, value: String| {
             h_flex()
                 .gap(px(10.))

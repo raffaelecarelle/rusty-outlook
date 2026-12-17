@@ -130,6 +130,7 @@ impl MailView {
                     all_day: false,
                     location: event.location,
                     show_as: ShowAs::Busy,
+                    calendar: 0,
                 });
             }
         }

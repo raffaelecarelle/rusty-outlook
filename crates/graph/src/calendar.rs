@@ -60,6 +60,9 @@ pub struct CalendarEvent {
     /// `Free`, `Tentative`, `Busy`, `Oof` or `WorkingElsewhere`.
     #[serde(default)]
     pub show_as: Option<String>,
+    /// Which calendar of the caller's list the event came from; set by whoever reads it.
+    #[serde(skip)]
+    pub calendar: usize,
 }
 
 /// The answer of one invitee (or of the mailbox owner): `None`, `Organizer`, `Accepted`,
@@ -185,13 +188,115 @@ pub(crate) fn event_url(id: &str) -> String {
 }
 
 /// Events of `from..to` with recurrences expanded, oldest first.
-pub(crate) fn calendar_view_url(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+/// Where the events of a calendar are read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalendarSource {
+    /// The default calendar of the mailbox.
+    Default,
+    /// Another calendar of the mailbox: one of its own or one shared with it. By id.
+    Calendar(String),
+    /// The calendar of a Microsoft 365 group the owner joined. By group id.
+    Group(String),
+}
+
+pub(crate) fn view_url(source: &CalendarSource, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
     let at = |time: DateTime<Utc>| encode(&time.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let base = match source {
+        CalendarSource::Default => format!("{API}/me"),
+        CalendarSource::Calendar(id) => format!("{API}/me/calendars/{}", encode(id)),
+        CalendarSource::Group(id) => format!("{API}/groups/{}/calendar", encode(id)),
+    };
     format!(
-        "{API}/me/calendarview?startDateTime={}&endDateTime={}&$top={PAGE}&$orderby=Start/DateTime&$select={FIELDS}",
+        "{base}/calendarview?startDateTime={}&endDateTime={}&$top={PAGE}&$orderby=Start/DateTime&$select={FIELDS}",
         at(from),
         at(to)
     )
+}
+
+pub(crate) fn calendar_view_url(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    view_url(&CalendarSource::Default, from, to)
+}
+
+/// A calendar the mailbox can read: its own, or one shared with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarInfo {
+    pub id: String,
+    pub name: String,
+    /// `#rrggbb` when the server has one.
+    pub color: Option<String>,
+    pub can_edit: bool,
+    pub is_default: bool,
+    /// Owned by the mailbox itself; false for a calendar shared by someone else.
+    pub mine: bool,
+}
+
+/// A Microsoft 365 group the owner joined, which has a calendar of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Every calendar the owner can pick from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CalendarCatalog {
+    pub calendars: Vec<CalendarInfo>,
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawCalendar {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    hex_color: Option<String>,
+    #[serde(default)]
+    can_edit: bool,
+    #[serde(default, rename = "IsDefaultCalendar")]
+    is_default: bool,
+    #[serde(default)]
+    owner: Option<MailAddress>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawGroup {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+impl CalendarInfo {
+    fn from_raw(raw: RawCalendar, me: &str) -> CalendarInfo {
+        let owner = raw
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.address.as_deref())
+            .unwrap_or("");
+        CalendarInfo {
+            mine: raw.is_default || owner.eq_ignore_ascii_case(me),
+            id: raw.id,
+            name: raw
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Calendar".into()),
+            color: raw
+                .hex_color
+                .filter(|color| color.len() == 7 && color.starts_with('#')),
+            can_edit: raw.can_edit,
+            is_default: raw.is_default,
+        }
+    }
+}
+
+pub(crate) fn calendars_url() -> String {
+    format!("{API}/me/calendars?$top=100")
+}
+
+pub(crate) fn groups_url() -> String {
+    format!("{API}/me/joinedgroups?$top=100")
 }
 
 impl OutlookMail {
@@ -269,14 +374,57 @@ impl OutlookMail {
         Ok(serde_json::from_value(answer.body)?)
     }
 
-    /// The events that touch `from..to`, recurrences expanded (`calendarview`).
+    /// The calendars of the mailbox (own and shared) and the groups it joined. A tenant that
+    /// does not let the owner list groups gives an empty group list, not an error.
+    pub async fn calendars(&self) -> Result<CalendarCatalog> {
+        let me = self.my_address().await.unwrap_or_default();
+        let page = self
+            .get_page_with::<RawCalendar>(&calendars_url(), None, CALENDAR_SCOPE)
+            .await?;
+        let groups = match self
+            .get_page_with::<RawGroup>(&groups_url(), None, CALENDAR_SCOPE)
+            .await
+        {
+            Ok(page) => page.items,
+            Err(_) => Vec::new(),
+        };
+        Ok(CalendarCatalog {
+            calendars: page
+                .items
+                .into_iter()
+                .map(|raw| CalendarInfo::from_raw(raw, &me))
+                .collect(),
+            groups: groups
+                .into_iter()
+                .map(|raw| GroupInfo {
+                    name: raw
+                        .display_name
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| "Group".into()),
+                    id: raw.id,
+                })
+                .collect(),
+        })
+    }
+
+    /// The events that touch `from..to` in the default calendar, recurrences expanded.
     pub async fn events(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<CalendarEvent>> {
+        self.events_in(&CalendarSource::Default, from, to).await
+    }
+
+    /// The events that touch `from..to` in one calendar (`calendarview`).
+    pub async fn events_in(
+        &self,
+        source: &CalendarSource,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<CalendarEvent>> {
         let mut events = Vec::new();
-        let mut link = calendar_view_url(from, to);
+        let mut link = view_url(source, from, to);
         for _ in 0..PAGES {
             let page = self
                 .get_page_with::<CalendarEvent>(&link, Some(PREFER_UTC), CALENDAR_SCOPE)
@@ -314,6 +462,64 @@ mod tests {
             "{url}"
         );
         assert!(crate::mail::ensure_outlook_url(&url).is_ok());
+    }
+
+    #[test]
+    fn each_source_has_its_own_encoded_view_url() {
+        let from = Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
+        let calendar = view_url(&CalendarSource::Calendar("AAMk/x=".into()), from, to);
+        assert!(
+            calendar.starts_with("https://outlook.office.com/api/v2.0/me/calendars/AAMk"),
+            "{calendar}"
+        );
+        assert!(
+            calendar.contains("/calendarview?startDateTime="),
+            "{calendar}"
+        );
+        assert!(
+            !calendar.contains("AAMk/x="),
+            "the id is encoded: {calendar}"
+        );
+        let group = view_url(&CalendarSource::Group("g-1".into()), from, to);
+        assert!(
+            group.starts_with(
+                "https://outlook.office.com/api/v2.0/groups/g-1/calendar/calendarview?"
+            ),
+            "{group}"
+        );
+        for url in [&calendar, &group, &calendars_url(), &groups_url()] {
+            assert!(crate::mail::ensure_outlook_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn calendars_are_mine_when_default_or_owned_and_shared_otherwise() {
+        let raw =
+            |value: serde_json::Value| -> RawCalendar { serde_json::from_value(value).unwrap() };
+        let mine = CalendarInfo::from_raw(
+            raw(
+                json!({"Id": "1", "Name": "Calendar", "IsDefaultCalendar": true, "CanEdit": true,
+                       "HexColor": "#0078d4", "Owner": {"Name": "Me", "Address": "x@example.test"}}),
+            ),
+            "me@example.test",
+        );
+        assert!(mine.mine && mine.is_default && mine.can_edit);
+        assert_eq!(mine.color.as_deref(), Some("#0078d4"));
+        let owned = CalendarInfo::from_raw(
+            raw(json!({"Id": "2", "Name": "Projects", "Owner": {"Address": "ME@example.test"}})),
+            "me@example.test",
+        );
+        assert!(owned.mine && !owned.is_default && !owned.can_edit);
+        let shared = CalendarInfo::from_raw(
+            raw(
+                json!({"Id": "3", "Name": " ", "HexColor": "", "Owner": {"Address": "ann@example.test"}}),
+            ),
+            "me@example.test",
+        );
+        assert!(!shared.mine);
+        assert_eq!(shared.name, "Calendar");
+        assert_eq!(shared.color, None);
     }
 
     #[test]

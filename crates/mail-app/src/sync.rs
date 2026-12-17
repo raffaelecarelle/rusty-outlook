@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use graph::{
-    CalendarEvent, EventDetail, MailAttachment, MailMessage, MailRecipient, NewEvent, NewMail,
-    OutlookMail, Rsvp,
+    CalendarCatalog, CalendarEvent, CalendarSource, EventDetail, MailAttachment, MailMessage,
+    MailRecipient, NewEvent, NewMail, OutlookMail, Rsvp,
 };
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -48,6 +48,10 @@ pub enum CalendarAnswer {
     Responded(String, Rsvp, Result<(), String>),
     /// A new event was created (its id) or not.
     Created(Result<String, String>),
+    /// The calendars to pick from, or why they could not be listed.
+    List(Result<CalendarCatalog, String>),
+    /// One of the calendars asked for (its index in the list) could not be read.
+    SourceFailed(usize),
 }
 
 /// Answers for the Calendar tab, oldest first; the window takes them all at each tick.
@@ -73,8 +77,11 @@ impl Target {
 }
 
 pub enum Request {
-    /// Read the events of this range; the answer lands in the `Calendar`.
-    Events(DateTime<Utc>, DateTime<Utc>),
+    /// Read the events of this range from these calendars (each with its index in the list of
+    /// the window); the answer lands in the `Calendar`.
+    Events(DateTime<Utc>, DateTime<Utc>, Vec<(usize, CalendarSource)>),
+    /// List the calendars to pick from; the answer lands in the `Calendar` as `List`.
+    Calendars,
     /// Read this event in full (attendees, body); the answer lands in the `Calendar`.
     EventDetail(String),
     /// Answer this invitation; the answer lands in the `Calendar` as `Responded`.
@@ -210,6 +217,7 @@ async fn serve(
         let (mut wanted_folder, mut wanted_body, mut wanted_search, mut wanted_draft) =
             (None, None, None, None);
         let mut wanted_events = None;
+        let mut wanted_list = false;
         let mut wanted_detail = None;
         let mut wanted_answers = Vec::new();
         let mut wanted_created = Vec::new();
@@ -227,7 +235,8 @@ async fn serve(
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Search(query) => wanted_search = Some(query),
-                Request::Events(from, to) => wanted_events = Some((from, to)),
+                Request::Events(from, to, sources) => wanted_events = Some((from, to, sources)),
+                Request::Calendars => wanted_list = true,
                 Request::EventDetail(id) => wanted_detail = Some(id),
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
                 Request::CreateEvent(event) => wanted_created.push(event),
@@ -294,12 +303,39 @@ async fn serve(
                 Err(error) => say(status, format!("Could not move the message: {error}")),
             }
         }
-        if let Some((from, to)) = wanted_events {
-            let result = mail
-                .events(from, to)
-                .await
-                .map_err(|error| error.to_string());
+        if wanted_list {
+            let result = mail.calendars().await.map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(CalendarAnswer::List(result));
+            }
+        }
+        if let Some((from, to, sources)) = wanted_events {
+            let mut events = Vec::new();
+            let mut failed = Vec::new();
+            let mut last_error = String::new();
+            for (index, source) in &sources {
+                match mail.events_in(source, from, to).await {
+                    Ok(mut found) => {
+                        for event in &mut found {
+                            event.calendar = *index;
+                        }
+                        events.extend(found);
+                    }
+                    Err(error) => {
+                        last_error = error.to_string();
+                        failed.push(*index);
+                    }
+                }
+            }
+            // One calendar that cannot be read does not hide the others; all of them failing is
+            // an error of the week.
+            let result = if !sources.is_empty() && failed.len() == sources.len() {
+                Err(last_error)
+            } else {
+                Ok(events)
+            };
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.extend(failed.into_iter().map(CalendarAnswer::SourceFailed));
                 calendar.push(CalendarAnswer::Week(from, result));
             }
         }

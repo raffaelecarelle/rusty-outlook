@@ -4,7 +4,7 @@ use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
     Utc,
 };
-use graph::{CalendarEvent, EventDetail, NewEvent};
+use graph::{CalendarCatalog, CalendarEvent, CalendarSource, EventDetail, NewEvent};
 
 /// How an event shows on the calendar of its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub struct Event {
     pub all_day: bool,
     pub location: String,
     pub show_as: ShowAs,
+    /// Index into the list of calendars shown.
+    pub calendar: usize,
 }
 
 impl Event {
@@ -62,8 +64,119 @@ impl Event {
                 Some("WorkingElsewhere") => ShowAs::Elsewhere,
                 _ => ShowAs::Busy,
             },
+            calendar: event.calendar,
         })
     }
+}
+
+/// Where a calendar of the list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The mailbox's own calendars.
+    Mine,
+    /// Calendars other people shared with the mailbox.
+    Shared,
+    /// The calendars of the Microsoft 365 groups the owner joined.
+    Organization,
+}
+
+impl Kind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Kind::Mine => "My calendars",
+            Kind::Shared => "Shared calendars",
+            Kind::Organization => "Organization",
+        }
+    }
+}
+
+/// One calendar of the list on the left, and whether its events show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    /// `0xrrggbb`.
+    pub color: u32,
+    pub section: Kind,
+    pub source: CalendarSource,
+    pub checked: bool,
+}
+
+/// Colours for a calendar the server gave none, by position in the list.
+const PALETTE: [u32; 6] = [0x479ef5, 0x6bb700, 0xb146c2, 0xe08a00, 0x00a7a7, 0xd13438];
+
+fn parse_color(hex: Option<&str>, index: usize) -> u32 {
+    hex.and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())
+        .filter(|color| *color <= 0xffffff)
+        .unwrap_or(PALETTE[index % PALETTE.len()])
+}
+
+/// The list before the server has answered: the default calendar, shown.
+pub fn placeholder() -> Vec<Entry> {
+    vec![Entry {
+        name: "Calendar".into(),
+        color: PALETTE[0],
+        section: Kind::Mine,
+        source: CalendarSource::Default,
+        checked: true,
+    }]
+}
+
+/// The list the server gave, in the order it shows: the default calendar first (and shown), then
+/// the other own calendars, the shared ones and the groups, all hidden until picked.
+// ponytail: only the default calendar is read until the owner picks another; a mailbox with
+// dozens of shared calendars would otherwise read dozens of them for every week.
+pub fn entries(catalog: &CalendarCatalog) -> Vec<Entry> {
+    let mut list: Vec<Entry> = Vec::new();
+    let mut calendars: Vec<_> = catalog.calendars.iter().collect();
+    // Stable: the default calendar first, then own, then shared; the server's order within each.
+    calendars.sort_by_key(|calendar| (!calendar.is_default, !calendar.mine));
+    for calendar in calendars {
+        let index = list.len();
+        list.push(Entry {
+            name: calendar.name.clone(),
+            color: parse_color(calendar.color.as_deref(), index),
+            section: if calendar.mine {
+                Kind::Mine
+            } else {
+                Kind::Shared
+            },
+            source: if calendar.is_default {
+                CalendarSource::Default
+            } else {
+                CalendarSource::Calendar(calendar.id.clone())
+            },
+            checked: calendar.is_default,
+        });
+    }
+    for group in &catalog.groups {
+        let index = list.len();
+        list.push(Entry {
+            name: group.name.clone(),
+            color: parse_color(None, index),
+            section: Kind::Organization,
+            source: CalendarSource::Group(group.id.clone()),
+            checked: false,
+        });
+    }
+    // A mailbox without a default calendar in the answer still shows its first calendar.
+    if !list.is_empty() && !list.iter().any(|entry| entry.checked) && !catalog.calendars.is_empty()
+    {
+        list[0].checked = true;
+    }
+    if list.is_empty() {
+        return placeholder();
+    }
+    list
+}
+
+/// What to read for the entries that are shown, each with its index in the list.
+pub fn sources(entries: &[Entry]) -> Vec<(usize, CalendarSource)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.checked)
+        .map(|(index, entry)| (index, entry.source.clone()))
+        .collect()
 }
 
 /// One invitee with the answer, as a word.
@@ -381,6 +494,7 @@ mod tests {
             all_day: false,
             location: String::new(),
             show_as: ShowAs::Busy,
+            calendar: 0,
         }
     }
 
@@ -657,5 +771,76 @@ mod tests {
             form_defaults(late, today),
             ("2026-12-17".into(), "22:00".into(), "23:00".into())
         );
+    }
+
+    fn info(
+        id: &str,
+        name: &str,
+        default: bool,
+        mine: bool,
+        color: Option<&str>,
+    ) -> graph::CalendarInfo {
+        graph::CalendarInfo {
+            id: id.into(),
+            name: name.into(),
+            color: color.map(str::to_owned),
+            can_edit: mine,
+            is_default: default,
+            mine,
+        }
+    }
+
+    #[test]
+    fn the_list_has_the_default_first_then_own_shared_and_groups_and_only_the_default_shows() {
+        let catalog = CalendarCatalog {
+            calendars: vec![
+                info("s", "Shared by Ann", false, false, Some("#112233")),
+                info("o", "Projects", false, true, None),
+                info("d", "Calendar", true, true, Some("#0078d4")),
+            ],
+            groups: vec![graph::GroupInfo {
+                id: "g".into(),
+                name: "Product".into(),
+            }],
+        };
+        let list = entries(&catalog);
+        let names: Vec<&str> = list.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Calendar", "Projects", "Shared by Ann", "Product"]);
+        let sections: Vec<Kind> = list.iter().map(|entry| entry.section).collect();
+        assert_eq!(
+            sections,
+            [Kind::Mine, Kind::Mine, Kind::Shared, Kind::Organization]
+        );
+        assert_eq!(list[0].source, CalendarSource::Default);
+        assert_eq!(list[1].source, CalendarSource::Calendar("o".into()));
+        assert_eq!(list[3].source, CalendarSource::Group("g".into()));
+        assert_eq!(
+            list.iter().map(|entry| entry.checked).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        // The server's colour is used; without one the palette gives each position its own.
+        assert_eq!(list[0].color, 0x0078d4);
+        assert_eq!(list[2].color, 0x112233);
+        assert_ne!(list[1].color, list[3].color);
+        // Only what is shown is read, with its place in the list.
+        assert_eq!(sources(&list), [(0, CalendarSource::Default)]);
+    }
+
+    #[test]
+    fn an_empty_answer_leaves_the_default_calendar_and_a_bad_colour_falls_back() {
+        assert_eq!(entries(&CalendarCatalog::default()), placeholder());
+        assert_eq!(parse_color(Some("#zzzzzz"), 1), PALETTE[1]);
+        assert_eq!(parse_color(Some("#ffffff"), 1), 0xffffff);
+        assert_eq!(parse_color(None, PALETTE.len()), PALETTE[0]);
+        // No default calendar in the answer: the first one still shows.
+        let list = entries(&CalendarCatalog {
+            calendars: vec![
+                info("a", "A", false, true, None),
+                info("b", "B", false, false, None),
+            ],
+            groups: Vec::new(),
+        });
+        assert_eq!(list.iter().filter(|entry| entry.checked).count(), 1);
+        assert!(list[0].checked);
     }
 }
