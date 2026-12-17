@@ -10,6 +10,7 @@ name = "teams-probe"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 graph.workspace = true
 mail-sync = { path = "../mail-sync" }

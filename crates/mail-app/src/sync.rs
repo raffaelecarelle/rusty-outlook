@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use graph::{MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail};
+use chrono::{DateTime, Utc};
+use graph::{CalendarEvent, MailAttachment, MailMessage, MailRecipient, NewMail, OutlookMail};
 use store::Store;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
@@ -34,6 +35,8 @@ pub struct OpenedDraft {
 pub type Opened = Arc<Mutex<Option<Result<OpenedDraft, String>>>>;
 /// The last server search: its query, and the ids found or why it failed.
 pub type Found = Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>;
+/// The events of the last range asked for (keyed by its start), or why they could not be read.
+pub type Calendar = Arc<Mutex<Option<(DateTime<Utc>, Result<Vec<CalendarEvent>, String>)>>>;
 /// The file attachments of the messages opened so far, by message id.
 pub type Attachments = Arc<Mutex<HashMap<String, Vec<MailAttachment>>>>;
 
@@ -55,6 +58,8 @@ impl Target {
 }
 
 pub enum Request {
+    /// Read the events of this range; the answer lands in the `Calendar`.
+    Events(DateTime<Utc>, DateTime<Utc>),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -97,6 +102,7 @@ pub fn spawn(
     outbox: Outbox,
     found: Found,
     opened: Opened,
+    calendar: Calendar,
 ) -> UnboundedSender<Request> {
     let (wanted, requests) = unbounded_channel::<Request>();
     std::thread::spawn(move || {
@@ -114,6 +120,7 @@ pub fn spawn(
                     &outbox,
                     &found,
                     &opened,
+                    &calendar,
                     requests,
                     folder_tx
                 ),
@@ -173,6 +180,7 @@ async fn serve(
     outbox: &Outbox,
     found: &Found,
     opened: &Opened,
+    calendar: &Calendar,
     mut requests: UnboundedReceiver<Request>,
     folder: watch::Sender<Option<String>>,
 ) {
@@ -180,6 +188,7 @@ async fn serve(
         // Several clicks in a row: only the last folder and the last body matter.
         let (mut wanted_folder, mut wanted_body, mut wanted_search, mut wanted_draft) =
             (None, None, None, None);
+        let mut wanted_events = None;
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -194,6 +203,7 @@ async fn serve(
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
                 Request::Search(query) => wanted_search = Some(query),
+                Request::Events(from, to) => wanted_events = Some((from, to)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -255,6 +265,15 @@ async fn serve(
                     let _ = store.remove_mail(&id);
                 }
                 Err(error) => say(status, format!("Could not move the message: {error}")),
+            }
+        }
+        if let Some((from, to)) = wanted_events {
+            let result = mail
+                .events(from, to)
+                .await
+                .map_err(|error| error.to_string());
+            if let Ok(mut calendar) = calendar.lock() {
+                *calendar = Some((from, result));
             }
         }
         if let Some(query) = wanted_search {

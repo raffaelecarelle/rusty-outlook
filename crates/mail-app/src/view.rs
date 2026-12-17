@@ -2,6 +2,8 @@
 //! message list and reading pane. Mirrors the layout of new Outlook the way Rusty Teams
 //! mirrors Teams.
 
+mod calendar_pane;
+
 use std::sync::{Arc, Mutex};
 
 use app_base::theme;
@@ -17,9 +19,10 @@ use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::sync::{
-    Attachments, Bodies, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
+    Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
 use crate::{attachment, compose};
+use calendar_pane::CalendarState;
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -38,6 +41,13 @@ fn blue() -> Hsla {
 
 fn ic(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
+}
+
+/// The tab of the rail on show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Mail,
+    Calendar,
 }
 
 /// The sign-in the window waits for: what to tell the user meanwhile, and the mailbox once it
@@ -118,6 +128,12 @@ pub struct MailView {
     outbox: Outbox,
     /// The answer to Edit on a draft, and the draft it brought, waiting for a window.
     opened: Opened,
+    section: Section,
+    /// The Monday of the week the calendar shows, its events and what the server said.
+    week: chrono::NaiveDate,
+    events: Vec<crate::calendar::Event>,
+    calendar_state: CalendarState,
+    calendar_slot: Calendar,
     /// Set while the window waits for the sign-in; the mailbox is shown once it is done.
     pending: Option<Pending>,
     opening: bool,
@@ -161,6 +177,11 @@ impl MailView {
             _search: subscription,
             outbox,
             opened: Arc::new(Mutex::new(None)),
+            section: Section::Mail,
+            week: crate::calendar::monday_of(Local::now().date_naive()),
+            events: Vec::new(),
+            calendar_state: CalendarState::Idle,
+            calendar_slot: Arc::new(Mutex::new(None)),
             pending: None,
             opening: false,
             ready_draft: None,
@@ -169,6 +190,12 @@ impl MailView {
         };
         view.load();
         view
+    }
+
+    /// Where the sync thread leaves the events asked for with `Request::Events`.
+    pub fn with_calendar(mut self, calendar: Calendar) -> Self {
+        self.calendar_slot = calendar;
+        self
     }
 
     /// The window shows `pending` until the sign-in is done, then takes its mailbox.
@@ -284,7 +311,7 @@ impl MailView {
         if full {
             self.load();
         }
-        let mut sent = false;
+        let mut sent = self.poll_calendar();
         if self.searching {
             let answer = self.found.lock().ok().and_then(|mut found| found.take());
             if let Some((query, result)) = answer {
@@ -953,7 +980,7 @@ impl MailView {
             .child(search)
     }
 
-    fn rail(&self) -> impl IntoElement {
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |icon: IconName, label: &'static str, active: bool| {
             let color = if active { blue() } else { theme::text_muted() };
             v_flex()
@@ -965,6 +992,7 @@ impl MailView {
                 .justify_center()
                 .gap(px(4.))
                 .rounded(px(10.))
+                .cursor_pointer()
                 .when(active, |item| item.bg(theme::surface_raised()))
                 .when(!active, |item| {
                     item.hover(|item| item.bg(theme::row_hover()))
@@ -978,15 +1006,29 @@ impl MailView {
                         .child(label),
                 )
         };
-        // ponytail: Calendar and People are placeholders until those tabs exist.
+        // ponytail: People is a placeholder until that tab exists.
         v_flex()
             .w(px(RAIL_WIDTH))
             .h_full()
             .flex_none()
             .items_center()
             .gap(px(2.))
-            .child(item(IconName::Mail, "Mail", true))
-            .child(item(IconName::Calendar, "Calendar", false))
+            .child(
+                item(IconName::Mail, "Mail", self.section == Section::Mail).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.section = Section::Mail;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item(
+                    IconName::Calendar,
+                    "Calendar",
+                    self.section == Section::Calendar,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
+            )
             .child(item(IconName::Users, "People", false))
     }
 
@@ -1654,6 +1696,22 @@ impl Render for MailView {
         if let Some(pending) = &self.pending {
             return self.signin_screen(pending).into_any_element();
         }
+        if self.section == Section::Calendar {
+            return v_flex()
+                .size_full()
+                .bg(theme::background())
+                .text_color(theme::text())
+                .text_size(px(14.))
+                .child(self.title_bar())
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.rail(cx))
+                        .child(self.calendar_pane(cx)),
+                )
+                .into_any_element();
+        }
         let panes = h_flex()
             .flex_1()
             .min_h_0()
@@ -1678,7 +1736,7 @@ impl Render for MailView {
             .text_size(px(14.))
             .child(self.title_bar())
             .child(
-                h_flex().flex_1().min_h_0().child(self.rail()).child(
+                h_flex().flex_1().min_h_0().child(self.rail(cx)).child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
@@ -2100,6 +2158,122 @@ mod tests {
             assert!(view.pending.is_none());
             assert!(view.wanted.is_some());
             assert!(!view.folders.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_calendar_asks_for_its_week_and_drops_answers_for_another(cx: &mut TestAppContext) {
+        use chrono::Duration;
+        use graph::{CalendarEvent, EventTime};
+
+        use crate::sync::Request;
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(None));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let monday = view.read_with(cx, |view, _| view.week);
+        let (from, to) = crate::calendar::range(monday);
+        match requests.try_recv() {
+            Ok(Request::Events(a, b)) => assert_eq!((a, b), (from, to)),
+            _ => panic!("expected an Events request"),
+        }
+        assert!(view.read_with(cx, |view, _| view.calendar_state
+            == super::calendar_pane::CalendarState::Loading));
+
+        // Opening the tab again does not ask again; the next week does.
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| {
+            view.show_week(monday + Duration::days(7), cx)
+        });
+        let (next_from, _) = crate::calendar::range(monday + Duration::days(7));
+        match requests.try_recv() {
+            Ok(Request::Events(a, _)) => assert_eq!(a, next_from),
+            _ => panic!("expected an Events request for the next week"),
+        }
+
+        // An answer for the week that was left is dropped.
+        let event = |title: &str| CalendarEvent {
+            id: "e".into(),
+            subject: Some(title.into()),
+            start: EventTime {
+                date_time: (next_from + Duration::hours(10))
+                    .format("%Y-%m-%dT%H:%M:%S.0000000")
+                    .to_string(),
+                time_zone: "UTC".into(),
+            },
+            end: EventTime {
+                date_time: (next_from + Duration::hours(11))
+                    .format("%Y-%m-%dT%H:%M:%S.0000000")
+                    .to_string(),
+                time_zone: "UTC".into(),
+            },
+            is_all_day: false,
+            is_cancelled: false,
+            location: None,
+            organizer: None,
+            show_as: None,
+        };
+        *calendar.lock().unwrap() = Some((from, Ok(vec![event("old")])));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.events.is_empty()));
+
+        // The answer for this week shows; a cancelled event does not.
+        let mut cancelled = event("gone");
+        cancelled.is_cancelled = true;
+        *calendar.lock().unwrap() = Some((next_from, Ok(vec![event("here"), cancelled])));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.events.len(), 1);
+            assert_eq!(view.events[0].title, "here");
+            assert!(view.calendar_state == super::calendar_pane::CalendarState::Ready);
+        });
+
+        // A failure shows its reason.
+        view.update(cx, |view, cx| view.show_week(monday, cx));
+        *calendar.lock().unwrap() = Some((from, Err("no token".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.calendar_state,
+            super::calendar_pane::CalendarState::Failed(error) if error == "no token"
+        )));
+    }
+
+    #[gpui_kit::test]
+    fn the_demo_calendar_fills_the_week_without_a_server(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        view.read_with(cx, |view, _| {
+            assert!(!view.events.is_empty());
+            assert!(view.calendar_state == super::calendar_pane::CalendarState::Ready);
         });
     }
 

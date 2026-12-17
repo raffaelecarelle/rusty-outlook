@@ -1,3 +1,4 @@
+mod calendar;
 mod client;
 mod cloud_files;
 mod content;
@@ -16,6 +17,7 @@ mod target;
 mod urls;
 mod writes;
 
+pub use calendar::{CalendarEvent, EventLocation, EventTime};
 pub use client::{BATCH_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};
 pub use error::{Error, Result};

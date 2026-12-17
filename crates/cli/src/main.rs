@@ -38,6 +38,8 @@ enum Command {
     /// its thread, and check conversation, thread headers, forwarded file and leftover drafts.
     /// Changes the mailbox: three mails to itself.
     MailForwardCheck,
+    /// Outlook: read the calendar for the next 14 days and print counts only (no titles).
+    CalendarEvents,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -104,6 +106,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailSelftest
             | Command::MailDraftCheck
             | Command::MailForwardCheck
+            | Command::CalendarEvents
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -123,6 +126,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailSelftest
         | Command::MailDraftCheck
         | Command::MailForwardCheck
+        | Command::CalendarEvents
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -426,6 +430,39 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     store.mail_message_count(&target.id)?
                 );
             }
+        }
+        Command::CalendarEvents => {
+            let mail = graph::OutlookMail::new(session);
+            let from = chrono::Utc::now();
+            let events = mail.events(from, from + chrono::Duration::days(14)).await?;
+            let count = |keep: &dyn Fn(&graph::CalendarEvent) -> bool| {
+                events.iter().filter(|event| keep(event)).count()
+            };
+            println!("events in the next 14 days: {}", events.len());
+            println!("all-day: {}", count(&|e| e.is_all_day));
+            println!("cancelled: {}", count(&|e| e.is_cancelled));
+            println!(
+                "with a location: {}",
+                count(&|e| e
+                    .location
+                    .as_ref()
+                    .is_some_and(|l| !l.display_name.is_empty()))
+            );
+            println!(
+                "times that parse as UTC: {} of {}",
+                count(&|e| e.start.utc().is_some() && e.end.utc().is_some()),
+                events.len()
+            );
+            for show in ["Free", "Tentative", "Busy", "Oof", "WorkingElsewhere"] {
+                println!(
+                    "show as {show}: {}",
+                    count(&|e| e.show_as.as_deref() == Some(show))
+                );
+            }
+            let sorted = events
+                .windows(2)
+                .all(|pair| pair[0].start.utc() <= pair[1].start.utc());
+            println!("oldest first: {sorted}");
         }
         Command::MailForwardCheck => {
             let mail = graph::OutlookMail::new(session);

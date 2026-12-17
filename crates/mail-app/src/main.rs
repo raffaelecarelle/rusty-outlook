@@ -4,6 +4,7 @@
 
 mod attachment;
 mod body;
+mod calendar;
 mod compose;
 mod demo;
 mod login;
@@ -124,6 +125,7 @@ fn start_sync(
         shared.outbox.clone(),
         shared.found.clone(),
         shared.opened.clone(),
+        shared.calendar.clone(),
     );
     (store, wanted)
 }
@@ -137,6 +139,7 @@ struct Shared {
     outbox: sync::Outbox,
     found: sync::Found,
     opened: sync::Opened,
+    calendar: sync::Calendar,
 }
 
 /// Starts a browser of the app's own and signs in through it (see `login`) on a thread of its
@@ -196,6 +199,7 @@ fn main() {
     let attachments = Arc::new(Mutex::new(HashMap::new()));
     let found = Arc::new(Mutex::new(None));
     let opened = Arc::new(Mutex::new(None));
+    let calendar = Arc::new(Mutex::new(None));
     let shared = Shared {
         status: status.clone(),
         bodies: bodies.clone(),
@@ -203,6 +207,7 @@ fn main() {
         outbox: outbox.clone(),
         found: found.clone(),
         opened: opened.clone(),
+        calendar: calendar.clone(),
     };
     // The browser the app started, closed again when the window is.
     let managed = Arc::new(Mutex::new(None));
@@ -262,7 +267,8 @@ fn main() {
                         window,
                         cx,
                     )
-                    .with_opened(opened);
+                    .with_opened(opened)
+                    .with_calendar(calendar);
                     match pending {
                         Some(pending) => view.with_pending(pending),
                         None => view,

@@ -20,8 +20,9 @@ use url::Url;
 use crate::error::{Error, Result};
 
 const RESOURCE: &str = "https://outlook.office.com";
-const API: &str = "https://outlook.office.com/api/v2.0";
+pub(crate) const API: &str = "https://outlook.office.com/api/v2.0";
 const READ_SCOPE: &str = "Mail.ReadWrite";
+pub(crate) const CALENDAR_SCOPE: &str = "Calendars.ReadWrite";
 const SEND_SCOPE: &str = "Mail.Send";
 /// Delta needs `track-changes`; the page size is `maxpagesize` (`$top` is ignored by delta).
 const PREFER_DELTA: &str = "odata.track-changes, odata.maxpagesize=100";
@@ -162,7 +163,7 @@ struct RawPage<T> {
 }
 
 impl<T: DeserializeOwned> MailPage<T> {
-    fn parse(body: Value) -> Result<Self> {
+    pub(crate) fn parse(body: Value) -> Result<Self> {
         let raw: RawPage<T> = serde_json::from_value(body)?;
         Ok(MailPage {
             items: raw.value,
@@ -240,7 +241,7 @@ pub struct NewMail {
     pub save_to_sent: bool,
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     crate::urls::segment(value)
 }
 
@@ -389,6 +390,16 @@ impl OutlookMail {
         url: &str,
         prefer: Option<&str>,
     ) -> Result<MailPage<T>> {
+        self.get_page_with(url, prefer, READ_SCOPE).await
+    }
+
+    /// A page of any Outlook REST collection, read with a token that carries `scope`.
+    pub(crate) async fn get_page_with<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        prefer: Option<&str>,
+        scope: &'static str,
+    ) -> Result<MailPage<T>> {
         ensure_outlook_url(url)?;
         let mut request = Request::get(url.to_owned());
         if let Some(prefer) = prefer {
@@ -398,7 +409,7 @@ impl OutlookMail {
         }
         let answer = self
             .session
-            .send(request, &Scope::new(RESOURCE, READ_SCOPE))
+            .send(request, &Scope::new(RESOURCE, scope))
             .await?;
         MailPage::parse(answer.body)
     }

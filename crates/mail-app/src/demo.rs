@@ -95,3 +95,98 @@ pub fn attachments(attachments: &crate::sync::Attachments) {
         );
     }
 }
+
+/// Synthetic events for the week of `monday`: meetings, three that overlap, an all-day one.
+pub fn events(monday: chrono::NaiveDate) -> Vec<crate::calendar::Event> {
+    use chrono::Duration;
+
+    use crate::calendar::{Event, ShowAs};
+
+    let at = |day: i64, hour: u32, minute: u32| {
+        (monday + Duration::days(day))
+            .and_hms_opt(hour, minute, 0)
+            .unwrap_or_default()
+    };
+    let timed = |title: &str, start, end, location: &str, show_as| Event {
+        title: title.into(),
+        start,
+        end,
+        all_day: false,
+        location: location.into(),
+        show_as,
+    };
+    vec![
+        timed(
+            "Team stand-up",
+            at(0, 9, 30),
+            at(0, 10, 0),
+            "Teams",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Design review",
+            at(0, 14, 0),
+            at(0, 15, 30),
+            "Room 4",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Budget check-in",
+            at(1, 10, 0),
+            at(1, 11, 0),
+            "Room 2",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Vendor call",
+            at(1, 10, 30),
+            at(1, 11, 30),
+            "Teams",
+            ShowAs::Tentative,
+        ),
+        timed(
+            "1:1 with Ann",
+            at(1, 10, 45),
+            at(1, 11, 15),
+            "",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Lunch",
+            at(2, 12, 30),
+            at(2, 13, 30),
+            "Canteen",
+            ShowAs::Free,
+        ),
+        timed(
+            "Release planning",
+            at(2, 15, 0),
+            at(2, 17, 0),
+            "Room 1",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Team stand-up",
+            at(3, 9, 30),
+            at(3, 10, 0),
+            "Teams",
+            ShowAs::Busy,
+        ),
+        timed(
+            "Customer workshop",
+            at(3, 13, 0),
+            at(3, 16, 30),
+            "Milan office",
+            ShowAs::Elsewhere,
+        ),
+        timed("Retro", at(4, 11, 0), at(4, 12, 0), "Room 4", ShowAs::Busy),
+        Event {
+            title: "Company holiday".into(),
+            start: at(4, 0, 0),
+            end: at(5, 0, 0),
+            all_day: true,
+            location: String::new(),
+            show_as: ShowAs::Oof,
+        },
+    ]
+}
