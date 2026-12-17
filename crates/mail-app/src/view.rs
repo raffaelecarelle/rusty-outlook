@@ -94,6 +94,9 @@ struct Compose {
     body: Entity<TextareaState>,
     /// Files to send with the message.
     files: Vec<NewAttachment>,
+    /// Cc and Bcc show their rows when they hold something or the user asked for them.
+    show_cc: bool,
+    show_bcc: bool,
     /// The message this one answers or forwards.
     thread: Option<Thread>,
     /// The draft being edited, once it exists on the server.
@@ -534,7 +537,7 @@ impl MailView {
         } = start;
         let to_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name@example.com, …"));
         to_input.update(cx, |input, cx| input.set_value(to, window, cx));
-        // ponytail: Cc and Bcc are always shown; Outlook hides them behind links.
+        let (show_cc, show_bcc) = (!cc.trim().is_empty(), !bcc.trim().is_empty());
         let cc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
         cc_input.update(cx, |input, cx| input.set_value(cc, window, cx));
         let bcc_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional"));
@@ -555,6 +558,8 @@ impl MailView {
             subject: subject_input,
             body,
             files: Vec::new(),
+            show_cc,
+            show_bcc,
             thread,
             draft_id,
             sending: false,
@@ -856,25 +861,73 @@ impl MailView {
             )
             .child(field(
                 "To",
-                Input::new(&compose.to)
-                    .appearance(false)
-                    .bordered(false)
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&compose.to).appearance(false).bordered(false)),
+                    )
+                    .when(!compose.show_cc, |row| {
+                        row.child(
+                            div()
+                                .id("compose-show-cc")
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(theme::text_muted())
+                                .hover(|link| link.bg(theme::row_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(compose) = &mut this.compose {
+                                        compose.show_cc = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Cc"),
+                        )
+                    })
+                    .when(!compose.show_bcc, |row| {
+                        row.child(
+                            div()
+                                .id("compose-show-bcc")
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(theme::text_muted())
+                                .hover(|link| link.bg(theme::row_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(compose) = &mut this.compose {
+                                        compose.show_bcc = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Bcc"),
+                        )
+                    })
                     .into_any_element(),
             ))
-            .child(field(
-                "Cc",
-                Input::new(&compose.cc)
-                    .appearance(false)
-                    .bordered(false)
-                    .into_any_element(),
-            ))
-            .child(field(
-                "Bcc",
-                Input::new(&compose.bcc)
-                    .appearance(false)
-                    .bordered(false)
-                    .into_any_element(),
-            ))
+            .when(compose.show_cc, |pane| {
+                pane.child(field(
+                    "Cc",
+                    Input::new(&compose.cc)
+                        .appearance(false)
+                        .bordered(false)
+                        .into_any_element(),
+                ))
+            })
+            .when(compose.show_bcc, |pane| {
+                pane.child(field(
+                    "Bcc",
+                    Input::new(&compose.bcc)
+                        .appearance(false)
+                        .bordered(false)
+                        .into_any_element(),
+                ))
+            })
             .child(field(
                 "Subject",
                 Input::new(&compose.subject)
@@ -992,7 +1045,12 @@ impl MailView {
                             .child("Outlook"),
                     ),
             );
-        // ponytail: the search box is only drawn; wire it to an FTS query over the cache.
+        // Mail searches its folder, People its contacts; the calendar has no search.
+        let input = match self.section {
+            Section::Mail => &self.search,
+            Section::People => &self.people_search,
+            Section::Calendar => return div().relative().flex_none().w_full().child(bar),
+        };
         let search = h_flex()
             .absolute()
             .top(px(8.))
@@ -1012,7 +1070,7 @@ impl MailView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.search).appearance(false).bordered(false)),
+                    .child(Input::new(input).appearance(false).bordered(false)),
             );
         div()
             .relative()
@@ -1077,8 +1135,6 @@ impl MailView {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // ponytail: Reply and Forward send a new message with "Re:"/"Fw:" in the subject; they set
-        // no thread headers (the server's /reply and /forward would).
         let command = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(id)
@@ -2827,6 +2883,57 @@ mod tests {
             assert!(view.people_more && view.people_state == CalendarState::Ready);
         });
         assert!(requests.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn cc_and_bcc_rows_show_only_when_they_hold_something(cx: &mut TestAppContext) {
+        use super::{ComposeKind, Start};
+
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                None,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        let start = |cc: &str, bcc: &str| Start {
+            title: "New message",
+            to: String::new(),
+            cc: cc.into(),
+            bcc: bcc.into(),
+            subject: String::new(),
+            text: String::new(),
+            thread: None,
+            draft_id: None,
+        };
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let compose = view.compose.as_ref().unwrap();
+                (compose.show_cc, compose.show_bcc)
+            })
+        };
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.start_compose(start("", " "), ComposeKind::Blank, window, cx)
+            })
+        });
+        assert_eq!(shown(cx), (false, false));
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.start_compose(start("a@example.test", ""), ComposeKind::Blank, window, cx)
+            })
+        });
+        assert_eq!(shown(cx), (true, false));
+        // A row the user opened stays open for the message.
+        view.update(cx, |view, _| view.compose.as_mut().unwrap().show_bcc = true);
+        assert_eq!(shown(cx), (true, true));
     }
 
     #[gpui_kit::test]

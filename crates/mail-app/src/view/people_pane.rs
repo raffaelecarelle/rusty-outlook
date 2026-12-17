@@ -162,23 +162,6 @@ impl MailView {
             .child(
                 div()
                     .flex_none()
-                    .mx(px(16.))
-                    .my(px(6.))
-                    .h(px(32.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(theme::surface_raised())
-                    .child(
-                        Input::new(&self.people_search)
-                            .appearance(false)
-                            .bordered(false),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
                     .px(px(16.))
                     .h(px(18.))
                     .text_size(px(12.))
