@@ -2569,7 +2569,8 @@ mod tests {
         view.update(cx, |view, cx| view.save_event_form(cx));
         view.update(cx, |view, cx| view.save_event_form(cx));
         match requests.try_recv() {
-            Ok(Request::CreateEvent(event)) => {
+            Ok(Request::CreateEvent(event, source)) => {
+                assert_eq!(source, graph::CalendarSource::Default);
                 assert_eq!(event.subject, "Plan");
                 assert_eq!(event.attendees, ["ann@example.test"]);
                 let local = Local.from_utc_datetime(&event.start.naive_utc());
@@ -2614,6 +2615,123 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_new_event_goes_to_the_picked_calendar_which_then_shows_and_a_read_only_one_is_refused(
+        cx: &mut TestAppContext,
+    ) {
+        use graph::{CalendarCatalog, CalendarInfo, CalendarSource};
+
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let info = |id: &str, default: bool, mine: bool, can_edit: bool| CalendarInfo {
+            id: id.into(),
+            name: id.into(),
+            color: None,
+            can_edit,
+            is_default: default,
+            mine,
+        };
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::List(Ok(CalendarCatalog {
+                calendars: vec![
+                    info("main", true, true, true),
+                    info("team", false, false, true),
+                    info("readonly", false, false, false),
+                ],
+                groups: vec![graph::GroupInfo {
+                    id: "g".into(),
+                    name: "Group".into(),
+                }],
+            })));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        while requests.try_recv().is_ok() {}
+
+        // The form starts on the first shown calendar that takes events.
+        cx.update(|window, app| view.update(app, |view, cx| view.open_event_form(window, cx)));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.event_form.as_ref().unwrap().calendar),
+            0
+        );
+        let fill = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    let form = view.event_form.as_ref().unwrap();
+                    form.title
+                        .update(cx, |input, cx| input.set_value("Plan", window, cx));
+                    form.date
+                        .update(cx, |input, cx| input.set_value("2027-01-12", window, cx));
+                    form.start
+                        .update(cx, |input, cx| input.set_value("09:30", window, cx));
+                    form.end
+                        .update(cx, |input, cx| input.set_value("10:00", window, cx));
+                })
+            })
+        };
+        fill(cx);
+
+        // A read-only calendar and a group are refused, with nothing sent.
+        for refused in [2, 3] {
+            view.update(cx, |view, cx| {
+                view.event_form.as_mut().unwrap().calendar = refused
+            });
+            view.update(cx, |view, cx| view.save_event_form(cx));
+            assert!(requests.try_recv().is_err());
+            let error = view.read_with(cx, |view, _| {
+                view.event_form.as_ref().unwrap().error.clone()
+            });
+            assert_eq!(error.as_deref(), Some("Pick a calendar that takes events"));
+        }
+
+        // The team calendar: the request names it, and once created it shows.
+        view.update(cx, |view, cx| {
+            view.event_form.as_mut().unwrap().calendar = 1
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        match requests.try_recv() {
+            Ok(Request::CreateEvent(_, source)) => {
+                assert_eq!(source, CalendarSource::Calendar("team".into()))
+            }
+            _ => panic!("expected a CreateEvent request"),
+        }
+        assert!(!view.read_with(cx, |view, _| view.calendars[1].checked));
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Created(Ok("e1".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| view.calendars[1].checked));
+        match requests.try_recv() {
+            Ok(Request::Events(_, _, sources)) => assert_eq!(
+                sources,
+                [
+                    (0, CalendarSource::Default),
+                    (1, CalendarSource::Calendar("team".into()))
+                ]
+            ),
+            _ => panic!("expected the week to be read again"),
+        }
+    }
+
+    #[gpui_kit::test]
     fn the_demo_adds_a_new_event_to_its_week_without_a_server(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -2644,6 +2762,26 @@ mod tests {
             assert!(view.event_form.is_none());
             assert_eq!(view.events.len(), before + 1);
             assert!(view.events.iter().any(|event| event.title == "Demo plan"));
+        });
+
+        // A new event in another calendar shows that calendar too.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_event_form(window, cx);
+                let form = view.event_form.as_mut().unwrap();
+                form.calendar = 1;
+                form.title
+                    .update(cx, |input, cx| input.set_value("Family plan", window, cx));
+            })
+        });
+        view.update(cx, |view, cx| view.save_event_form(cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.calendars[1].checked);
+            assert!(
+                view.events
+                    .iter()
+                    .any(|event| event.title == "Family plan" && event.calendar == 1)
+            );
         });
     }
 

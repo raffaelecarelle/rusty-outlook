@@ -151,8 +151,17 @@ pub(crate) fn new_event_body(event: &NewEvent) -> serde_json::Value {
     body
 }
 
+/// Where an event is created in `source`.
+pub(crate) fn events_url_in(source: &CalendarSource) -> String {
+    match source {
+        CalendarSource::Default => format!("{API}/me/events"),
+        CalendarSource::Calendar(id) => format!("{API}/me/calendars/{}/events", encode(id)),
+        CalendarSource::Group(id) => format!("{API}/groups/{}/calendar/events", encode(id)),
+    }
+}
+
 pub(crate) fn events_url() -> String {
-    format!("{API}/me/events")
+    events_url_in(&CalendarSource::Default)
 }
 
 /// How the mailbox owner answers an invitation.
@@ -324,7 +333,16 @@ impl OutlookMail {
     /// Creates `event` in the default calendar and returns its id. With attendees the server
     /// sends the invitations.
     pub async fn create_event(&self, event: &NewEvent) -> Result<String> {
-        let url = events_url();
+        self.create_event_in(&CalendarSource::Default, event).await
+    }
+
+    /// `create_event` in a calendar of the owner's choice.
+    pub async fn create_event_in(
+        &self,
+        source: &CalendarSource,
+        event: &NewEvent,
+    ) -> Result<String> {
+        let url = events_url_in(source);
         crate::mail::ensure_outlook_url(&url)?;
         let answer = self
             .session
@@ -602,6 +620,21 @@ mod tests {
             "https://outlook.office.com/api/v2.0/me/events"
         );
         assert!(crate::mail::ensure_outlook_url(&events_url()).is_ok());
+        let other = events_url_in(&CalendarSource::Calendar("AAMk/x=".into()));
+        assert!(
+            other.starts_with("https://outlook.office.com/api/v2.0/me/calendars/AAMk"),
+            "{other}"
+        );
+        assert!(
+            other.ends_with("/events") && !other.contains("AAMk/x="),
+            "{other}"
+        );
+        let group = events_url_in(&CalendarSource::Group("g-1".into()));
+        assert_eq!(
+            group,
+            "https://outlook.office.com/api/v2.0/groups/g-1/calendar/events"
+        );
+        assert!(crate::mail::ensure_outlook_url(&other).is_ok());
     }
 
     #[test]

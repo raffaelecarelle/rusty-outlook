@@ -99,6 +99,8 @@ pub struct Entry {
     pub section: Kind,
     pub source: CalendarSource,
     pub checked: bool,
+    /// Events can be added to it.
+    pub can_edit: bool,
 }
 
 /// Colours for a calendar the server gave none, by position in the list.
@@ -118,6 +120,7 @@ pub fn placeholder() -> Vec<Entry> {
         section: Kind::Mine,
         source: CalendarSource::Default,
         checked: true,
+        can_edit: true,
     }]
 }
 
@@ -146,6 +149,7 @@ pub fn entries(catalog: &CalendarCatalog) -> Vec<Entry> {
                 CalendarSource::Calendar(calendar.id.clone())
             },
             checked: calendar.is_default,
+            can_edit: calendar.can_edit,
         });
     }
     for group in &catalog.groups {
@@ -156,6 +160,8 @@ pub fn entries(catalog: &CalendarCatalog) -> Vec<Entry> {
             section: Kind::Organization,
             source: CalendarSource::Group(group.id.clone()),
             checked: false,
+            // ponytail: no events are created in a group's calendar (the REST path is untried).
+            can_edit: false,
         });
     }
     // A mailbox without a default calendar in the answer still shows its first calendar.

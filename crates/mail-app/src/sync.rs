@@ -87,7 +87,7 @@ pub enum Request {
     /// Answer this invitation; the answer lands in the `Calendar` as `Responded`.
     Respond(String, Rsvp),
     /// Create this event; the answer lands in the `Calendar` as `Created`.
-    CreateEvent(NewEvent),
+    CreateEvent(NewEvent, CalendarSource),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -239,7 +239,7 @@ async fn serve(
                 Request::Calendars => wanted_list = true,
                 Request::EventDetail(id) => wanted_detail = Some(id),
                 Request::Respond(id, answer) => wanted_answers.push((id, answer)),
-                Request::CreateEvent(event) => wanted_created.push(event),
+                Request::CreateEvent(event, source) => wanted_created.push((event, source)),
                 Request::OpenDraft(id) => wanted_draft = Some(id),
                 Request::SaveDraft(draft) => drafts.push(draft),
                 Request::Read(id, read) => reads.push((id, read)),
@@ -339,9 +339,9 @@ async fn serve(
                 calendar.push(CalendarAnswer::Week(from, result));
             }
         }
-        for event in wanted_created {
+        for (event, source) in wanted_created {
             let result = mail
-                .create_event(&event)
+                .create_event_in(&source, &event)
                 .await
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {

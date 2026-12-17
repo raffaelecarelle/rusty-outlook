@@ -47,7 +47,12 @@ enum Command {
     /// Outlook: creates ONE event WITHOUT attendees (so no mail goes out) two days from now at
     /// 03:00 UTC for 15 minutes, reads it back, deletes it and checks it is gone. Changes the
     /// calendar for a moment. Prints booleans only.
-    CalendarCreateCheck,
+    CalendarCreateCheck {
+        /// Create it in this calendar of the list (0 = first one the server gives) instead of the
+        /// default one. Calendars of other people are shared: the event shows to them for a moment.
+        #[arg(long)]
+        calendar: Option<usize>,
+    },
     /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
     /// status codes, never names or addresses.
@@ -123,7 +128,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::MailForwardCheck
             | Command::CalendarEvents
             | Command::CalendarRespondCheck
-            | Command::CalendarCreateCheck
+            | Command::CalendarCreateCheck { .. }
             | Command::CalendarList
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
@@ -146,7 +151,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::MailForwardCheck
         | Command::CalendarEvents
         | Command::CalendarRespondCheck
-        | Command::CalendarCreateCheck
+        | Command::CalendarCreateCheck { .. }
         | Command::CalendarList
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
@@ -665,10 +670,29 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 }
             }
         }
-        Command::CalendarCreateCheck => {
+        Command::CalendarCreateCheck { calendar } => {
             use chrono::{Datelike, Duration, TimeZone};
 
             let mail = graph::OutlookMail::new(session);
+            let source = match calendar {
+                None => graph::CalendarSource::Default,
+                Some(index) => {
+                    let catalog = mail.calendars().await?;
+                    let chosen = catalog.calendars.get(index).ok_or("no such calendar")?;
+                    if !chosen.can_edit {
+                        return Err("that calendar takes no events".into());
+                    }
+                    println!(
+                        "target calendar: default {}; mine {}",
+                        chosen.is_default, chosen.mine
+                    );
+                    if chosen.is_default {
+                        graph::CalendarSource::Default
+                    } else {
+                        graph::CalendarSource::Calendar(chosen.id.clone())
+                    }
+                }
+            };
             let day = chrono::Utc::now() + Duration::days(2);
             let start = chrono::Utc
                 .with_ymd_and_hms(day.year(), day.month(), day.day(), 3, 0, 0)
@@ -682,7 +706,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 attendees: Vec::new(),
                 body: "Created by the selftest. Safe to delete.".into(),
             };
-            let id = mail.create_event(&new).await?;
+            let id = mail.create_event_in(&source, &new).await?;
             println!("created: ok");
             // Whatever the checks say, the event is deleted afterwards.
             let checks = async {
@@ -710,7 +734,11 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 println!("is organizer: {}", back.is_organizer == Some(true));
                 println!("attendees: {}", back.attendees.len());
                 let week = mail
-                    .events(new.start - Duration::hours(1), new.end + Duration::hours(1))
+                    .events_in(
+                        &source,
+                        new.start - Duration::hours(1),
+                        new.end + Duration::hours(1),
+                    )
                     .await?;
                 println!("in the calendar view: {}", week.iter().any(|e| e.id == id));
                 Ok::<_, Box<dyn std::error::Error>>(())
@@ -719,7 +747,11 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
             mail.delete_event(&id).await?;
             println!("deleted: ok");
             let week = mail
-                .events(new.start - Duration::hours(1), new.end + Duration::hours(1))
+                .events_in(
+                    &source,
+                    new.start - Duration::hours(1),
+                    new.end + Duration::hours(1),
+                )
                 .await?;
             println!(
                 "gone from the calendar view: {}",

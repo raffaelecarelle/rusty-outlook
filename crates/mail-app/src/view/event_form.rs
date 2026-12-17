@@ -20,6 +20,8 @@ pub(super) struct EventForm {
     pub(super) sending: bool,
     /// The week the new event is in, to show it once it exists.
     pub(super) monday: NaiveDate,
+    /// The calendar it goes to (index into the list of calendars).
+    pub(super) calendar: usize,
     pub(super) error: Option<String>,
 }
 
@@ -54,6 +56,13 @@ impl MailView {
         });
         title.update(cx, |input, cx| input.focus(window, cx));
         self.selected_event = None;
+        // The first calendar that shows and takes events, else the first that takes events.
+        let writable = |checked: bool| {
+            self.calendars
+                .iter()
+                .position(|entry| entry.can_edit && (entry.checked || !checked))
+        };
+        let calendar = writable(true).or(writable(false)).unwrap_or(0);
         self.event_form = Some(EventForm {
             title,
             date,
@@ -64,6 +73,7 @@ impl MailView {
             body,
             sending: false,
             monday: self.week,
+            calendar,
             error: None,
         });
         cx.notify();
@@ -106,9 +116,18 @@ impl MailView {
             }
         };
         let monday = calendar::monday_of(event.start.with_timezone(&Local).date_naive());
+        let index = self.event_form.as_ref().map_or(0, |form| form.calendar);
+        let Some(entry) = self.calendars.get(index).filter(|entry| entry.can_edit) else {
+            if let Some(form) = &mut self.event_form {
+                form.error = Some("Pick a calendar that takes events".into());
+            }
+            cx.notify();
+            return;
+        };
+        let source = entry.source.clone();
         match &self.wanted {
             Some(wanted) => {
-                if wanted.send(Request::CreateEvent(event)).is_ok()
+                if wanted.send(Request::CreateEvent(event, source)).is_ok()
                     && let Some(form) = &mut self.event_form
                 {
                     form.sending = true;
@@ -120,8 +139,8 @@ impl MailView {
             None => {
                 self.event_form = None;
                 self.week = monday;
-                self.events = crate::demo::events(monday);
-                self.calendar_state = CalendarState::Ready;
+                self.calendars[index].checked = true;
+                self.load_week();
                 self.events.push(Event {
                     id: format!("demo-new-{}", event.start.timestamp()),
                     title: event.subject,
@@ -130,7 +149,7 @@ impl MailView {
                     all_day: false,
                     location: event.location,
                     show_as: ShowAs::Busy,
-                    calendar: 0,
+                    calendar: index,
                 });
             }
         }
@@ -144,7 +163,11 @@ impl MailView {
         };
         match result {
             Ok(_) => {
-                // The week of the new event is read again; it holds the event.
+                // The week of the new event is read again; it holds the event, so its calendar
+                // shows.
+                if let Some(entry) = self.calendars.get_mut(form.calendar) {
+                    entry.checked = true;
+                }
                 self.week = form.monday;
                 self.event_form = None;
                 self.calendar_state = CalendarState::Loading;
@@ -252,6 +275,7 @@ impl MailView {
                                 .child("New event"),
                         )
                         .child(field("Title", plain(&form.title)))
+                        .child(field("Calendar", self.calendar_choice(form.calendar, cx)))
                         .child(field("Date", plain(&form.date)))
                         .child(field("From", plain(&form.start)))
                         .child(field("To", plain(&form.end)))
@@ -280,5 +304,42 @@ impl MailView {
                         ),
                 ),
         )
+    }
+
+    /// The calendars that take events, one chip each; the picked one is filled.
+    fn calendar_choice(&self, picked: usize, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .py(px(2.))
+            .children(
+                self.calendars
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.can_edit)
+                    .map(|(index, entry)| {
+                        let color = theme::color(entry.color);
+                        h_flex()
+                            .id(format!("event-calendar-{index}"))
+                            .h(px(24.))
+                            .max_w(px(150.))
+                            .px(px(8.))
+                            .items_center()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(color)
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .when(index == picked, |chip| chip.bg(color).text_color(white()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(form) = &mut this.event_form {
+                                    form.calendar = index;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().truncate().child(entry.name.clone()))
+                    }),
+            )
+            .into_any_element()
     }
 }

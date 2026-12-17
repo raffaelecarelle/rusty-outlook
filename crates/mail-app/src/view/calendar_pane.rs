@@ -424,10 +424,16 @@ impl MailView {
         // All-day events: one row each, over the days they cover.
         let spans = calendar::spans(&self.events, monday);
         // ponytail: more than five all-day rows scroll inside their own area.
+        // 24 px a row and a little room under the last; none when there are no all-day events.
+        let all_day_height = if spans.is_empty() {
+            0.
+        } else {
+            (spans.len() as f32 * 24. + 4.).min(ALL_DAY_MAX)
+        };
         let all_day = v_flex()
             .id("calendar-allday")
             .flex_none()
-            .max_h(px(ALL_DAY_MAX))
+            .h(px(all_day_height))
             .overflow_y_scrollbar()
             .when(!spans.is_empty(), |rows| rows.pb(px(4.)))
             .children(spans.iter().map(|span| {
