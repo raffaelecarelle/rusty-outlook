@@ -39,6 +39,16 @@ pub enum DetailState {
     Failed(String),
 }
 
+/// Where the deletion of the event on show stands.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DeleteState {
+    Idle,
+    /// The first click was made; the second one deletes.
+    Confirm,
+    Sending,
+    Failed(String),
+}
+
 /// Where the answer to an invitation stands.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RespondState {
@@ -85,6 +95,7 @@ impl MailView {
     pub(super) fn show_week(&mut self, monday: NaiveDate, cx: &mut Context<Self>) {
         self.week = monday;
         self.selected_event = None;
+        self.delete_state = DeleteState::Idle;
         self.load_week();
         cx.notify();
     }
@@ -222,6 +233,24 @@ impl MailView {
                     self.calendar_failed += 1;
                     changed = true;
                 }
+                CalendarAnswer::Deleted(id, result)
+                    if self
+                        .selected_event
+                        .and_then(|index| self.events.get(index))
+                        .is_some_and(|event| event.id == id) =>
+                {
+                    match result {
+                        // The week is read again without it.
+                        Ok(()) => {
+                            self.delete_state = DeleteState::Idle;
+                            self.selected_event = None;
+                            self.calendar_state = CalendarState::Loading;
+                            self.load_week();
+                        }
+                        Err(error) => self.delete_state = DeleteState::Failed(error),
+                    }
+                    changed = true;
+                }
                 CalendarAnswer::Created(result) => {
                     self.event_created(result);
                     changed = true;
@@ -270,6 +299,40 @@ impl MailView {
         cx.notify();
     }
 
+    /// The first click on Delete asks to confirm; the second deletes the event on show.
+    pub(super) fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(event) = self
+            .selected_event
+            .and_then(|index| self.events.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        match self.delete_state {
+            DeleteState::Sending => return,
+            DeleteState::Idle | DeleteState::Failed(_) => {
+                self.delete_state = DeleteState::Confirm;
+                cx.notify();
+                return;
+            }
+            DeleteState::Confirm => {}
+        }
+        match &self.wanted {
+            Some(wanted) => {
+                if wanted.send(Request::DeleteEvent(event.id)).is_ok() {
+                    self.delete_state = DeleteState::Sending;
+                }
+            }
+            // Demo mode has no server: the event just leaves the week.
+            None => {
+                self.events.retain(|other| other.id != event.id);
+                self.selected_event = None;
+                self.delete_state = DeleteState::Idle;
+            }
+        }
+        cx.notify();
+    }
+
     /// Opens the detail panel of `events[index]` and asks for the event in full.
     pub(super) fn select_event(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(event) = self.events.get(index) else {
@@ -277,6 +340,7 @@ impl MailView {
         };
         self.selected_event = Some(index);
         self.respond_state = RespondState::Idle;
+        self.delete_state = DeleteState::Idle;
         match &self.wanted {
             Some(wanted) => {
                 self.event_detail = DetailState::Loading;
@@ -893,6 +957,74 @@ impl MailView {
                         );
                     }
                 }
+                // Deleting needs a second click, and only a calendar that takes edits has it.
+                if self
+                    .calendars
+                    .get(event.calendar)
+                    .is_none_or(|entry| entry.can_edit)
+                {
+                    let confirm = self.delete_state == DeleteState::Confirm;
+                    let sending = self.delete_state == DeleteState::Sending;
+                    let red = theme::color(0xd13438);
+                    let mut controls = h_flex().mt(px(8.)).gap(px(8.)).items_center().child(
+                        h_flex()
+                            .id("event-delete")
+                            .h(px(30.))
+                            .px(px(12.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(red)
+                            .text_size(px(13.))
+                            .when(!confirm, |button| button.text_color(red))
+                            .when(confirm, |button| button.bg(red).text_color(white()))
+                            .when(sending, |button| button.opacity(0.5))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
+                            .child(if sending {
+                                "Deleting…"
+                            } else if confirm {
+                                "Yes, delete"
+                            } else {
+                                "Delete"
+                            }),
+                    );
+                    if confirm {
+                        controls = controls.child(
+                            h_flex()
+                                .id("event-keep")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .hover(|button| button.bg(theme::row_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.delete_state = DeleteState::Idle;
+                                    cx.notify();
+                                }))
+                                .child("Keep"),
+                        );
+                    }
+                    content = content.child(controls);
+                    if confirm && detail.notifies {
+                        content = content.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child("The people invited get a cancellation."),
+                        );
+                    }
+                    if let DeleteState::Failed(error) = &self.delete_state {
+                        content = content.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(red)
+                                .child(format!("Could not delete the event: {error}")),
+                        );
+                    }
+                }
                 if !detail.body.is_empty() {
                     content = content.child(
                         div()
@@ -951,6 +1083,7 @@ impl MailView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.selected_event = None;
                                         this.respond_state = RespondState::Idle;
+                                        this.delete_state = DeleteState::Idle;
                                         cx.notify();
                                     }))
                                     .child(ic(IconName::X, 14., theme::text_muted())),

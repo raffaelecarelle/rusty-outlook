@@ -205,6 +205,8 @@ pub struct Detail {
     pub link: Option<String>,
     /// An invitation from someone else: the owner can accept, try or decline it.
     pub can_respond: bool,
+    /// The owner organized it and invited people: deleting it sends them a cancellation.
+    pub notifies: bool,
 }
 
 /// Longest body shown; the rest is cut.
@@ -265,6 +267,7 @@ impl Detail {
             body: text.trim().chars().take(BODY_LIMIT).collect(),
             link: meeting_link(raw),
             can_respond: event.is_organizer != Some(true),
+            notifies: event.is_organizer == Some(true) && !event.attendees.is_empty(),
         }
     }
 }
@@ -848,5 +851,31 @@ mod tests {
         });
         assert_eq!(list.iter().filter(|entry| entry.checked).count(), 1);
         assert!(list[0].checked);
+    }
+
+    #[test]
+    fn deleting_warns_only_when_the_owner_organized_a_meeting_with_people() {
+        let detail = |organizer: bool, attendees: usize| {
+            let people: Vec<_> = (0..attendees)
+                .map(|n| serde_json::json!({"EmailAddress": {"Address": format!("p{n}@example.test")}}))
+                .collect();
+            let event: EventDetail = serde_json::from_value(serde_json::json!({
+                "Id": "e", "IsOrganizer": organizer, "Attendees": people,
+                "Start": {"DateTime": "2026-12-17T09:00:00.0000000", "TimeZone": "UTC"},
+                "End": {"DateTime": "2026-12-17T10:00:00.0000000", "TimeZone": "UTC"},
+            }))
+            .unwrap();
+            Detail::from_server(&event)
+        };
+        assert!(detail(true, 2).notifies);
+        assert!(
+            !detail(true, 0).notifies,
+            "an event of one's own invites nobody"
+        );
+        assert!(
+            !detail(false, 2).notifies,
+            "an invitation from someone else tells nobody"
+        );
+        assert!(detail(false, 2).can_respond && !detail(true, 2).can_respond);
     }
 }

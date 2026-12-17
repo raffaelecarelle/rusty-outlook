@@ -275,6 +275,7 @@ pub fn detail(event: &crate::calendar::Event) -> crate::calendar::Detail {
             event.title
         ),
         can_respond: true,
+        notifies: false,
         link: (event.location == "Teams")
             .then(|| "https://teams.microsoft.com/l/meetup-join/demo".to_owned()),
     }

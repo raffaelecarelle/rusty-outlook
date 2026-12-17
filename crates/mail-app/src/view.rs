@@ -23,7 +23,7 @@ use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
 use crate::{attachment, calendar, compose};
-use calendar_pane::{CalendarState, DetailState, RespondState};
+use calendar_pane::{CalendarState, DeleteState, DetailState, RespondState};
 
 /// Messages read from the cache at first and added by each "Show more".
 const LIST_LIMIT: usize = 200;
@@ -139,6 +139,7 @@ pub struct MailView {
     selected_event: Option<usize>,
     event_detail: DetailState,
     respond_state: RespondState,
+    delete_state: DeleteState,
     /// The calendars to pick from, and which of them show.
     calendars: Vec<calendar::Entry>,
     /// How many calendars of the week on show could not be read.
@@ -196,6 +197,7 @@ impl MailView {
             selected_event: None,
             event_detail: DetailState::Loading,
             respond_state: RespondState::Idle,
+            delete_state: DeleteState::Idle,
             calendars: calendar::placeholder(),
             calendar_failed: 0,
             event_form: None,
@@ -2965,6 +2967,109 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn deleting_an_event_needs_a_second_click_then_asks_the_server_and_reads_the_week_again(
+        cx: &mut TestAppContext,
+    ) {
+        use chrono::Duration;
+        use graph::{CalendarEvent, EventTime};
+
+        use super::calendar_pane::DeleteState;
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                Arc::new(Store::open_in_memory().unwrap()),
+                Some(wanted),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        view.update(cx, |view, cx| view.open_calendar(cx));
+        let (from, _) = crate::calendar::range(view.read_with(cx, |view, _| view.week));
+        let time = |hours: i64| EventTime {
+            date_time: (from + Duration::hours(hours))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string(),
+            time_zone: "UTC".into(),
+        };
+        calendar.lock().unwrap().push(CalendarAnswer::Week(
+            from,
+            Ok(vec![CalendarEvent {
+                id: "e1".into(),
+                subject: Some("Plan".into()),
+                start: time(10),
+                end: time(11),
+                is_all_day: false,
+                is_cancelled: false,
+                location: None,
+                organizer: None,
+                show_as: None,
+                calendar: 0,
+            }]),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.update(cx, |view, cx| view.select_event(0, cx));
+        while requests.try_recv().is_ok() {}
+
+        // The first click only asks to confirm; "Keep" goes back.
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        assert!(requests.try_recv().is_err());
+        assert!(view.read_with(cx, |view, _| view.delete_state == DeleteState::Confirm));
+        view.update(cx, |view, cx| view.delete_state = DeleteState::Idle);
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        assert!(requests.try_recv().is_err());
+
+        // The second click sends one request; more clicks while it is out send nothing.
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        match requests.try_recv() {
+            Ok(Request::DeleteEvent(id)) => assert_eq!(id, "e1"),
+            _ => panic!("expected a DeleteEvent request"),
+        }
+        assert!(requests.try_recv().is_err());
+        assert!(view.read_with(cx, |view, _| view.delete_state == DeleteState::Sending));
+
+        // A refusal shows its reason; the next click asks to confirm again.
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Deleted("e1".into(), Err("denied".into())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        assert!(view.read_with(cx, |view, _| matches!(
+            &view.delete_state,
+            DeleteState::Failed(error) if error == "denied"
+        )));
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        assert!(view.read_with(cx, |view, _| view.delete_state == DeleteState::Confirm));
+
+        // Once deleted, the panel closes and the week is read again.
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        while requests.try_recv().is_ok() {}
+        calendar
+            .lock()
+            .unwrap()
+            .push(CalendarAnswer::Deleted("e1".into(), Ok(())));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        match requests.try_recv() {
+            Ok(Request::Events(a, _, _)) => assert_eq!(a, from),
+            _ => panic!("expected the week to be read again"),
+        }
+        view.read_with(cx, |view, _| {
+            assert!(view.selected_event.is_none());
+            assert!(view.delete_state == DeleteState::Idle);
+        });
+    }
+
+    #[gpui_kit::test]
     fn the_demo_calendar_fills_the_week_without_a_server(cx: &mut TestAppContext) {
         use super::calendar_pane::DetailState;
 
@@ -2993,6 +3098,20 @@ mod tests {
             &view.event_detail,
             DetailState::Ready(_)
         )));
+
+        // Deleting takes the event out of the week after the second click.
+        let before_delete = view.read_with(cx, |view, _| view.events.len());
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.events.len()),
+            before_delete
+        );
+        view.update(cx, |view, cx| view.delete_selected(cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.events.len()),
+            before_delete - 1
+        );
+        view.update(cx, |view, cx| view.select_event(0, cx));
 
         // An answer shows at once; a decline takes the event out of the week.
         view.update(cx, |view, cx| view.respond(graph::Rsvp::Tentative, cx));
