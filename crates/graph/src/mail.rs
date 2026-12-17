@@ -19,9 +19,9 @@ use url::Url;
 
 use crate::error::{Error, Result};
 
-const RESOURCE: &str = "https://outlook.office.com";
+pub(crate) const RESOURCE: &str = "https://outlook.office.com";
 pub(crate) const API: &str = "https://outlook.office.com/api/v2.0";
-const READ_SCOPE: &str = "Mail.ReadWrite";
+pub(crate) const READ_SCOPE: &str = "Mail.ReadWrite";
 pub(crate) const CALENDAR_SCOPE: &str = "Calendars.ReadWrite";
 pub(crate) const CONTACTS_SCOPE: &str = "Contacts.ReadWrite";
 /// The people the owner works with and the directory (`/me/people`).
@@ -113,6 +113,9 @@ pub struct MailMessage {
     pub flag: Option<MailFlag>,
     #[serde(default)]
     pub is_draft: Option<bool>,
+    /// The names of the categories set on the message.
+    #[serde(default)]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub cc_recipients: Vec<MailRecipient>,
     #[serde(default)]

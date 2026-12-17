@@ -9,6 +9,7 @@ mod library;
 mod mail;
 mod mailbox;
 mod models;
+mod organize;
 mod outgoing;
 mod page;
 mod people;

@@ -63,6 +63,10 @@ pub enum CalendarAnswer {
     ContactDeleted(String, Result<(), String>),
     /// The people of the directory that match the text that was searched, or why not.
     Directory(String, Result<Vec<graph::Contact>, String>),
+    /// The categories of a message and all the categories there are, or why not.
+    Categories(String, Result<(Vec<String>, Vec<String>), String>),
+    /// A message got its categories, or the server refused.
+    CategoriesSet(String, Result<(), String>),
     /// The calendars to pick from, or why they could not be listed.
     List(Result<CalendarCatalog, String>),
     /// One of the calendars asked for (its index in the list) could not be read.
@@ -119,6 +123,17 @@ pub enum Request {
     SearchPeople(String),
     /// Moves a timed event to other times (start, end), changing nothing else.
     RescheduleEvent(String, DateTime<Utc>, DateTime<Utc>),
+    /// Creates a folder with this name (under the mailbox root).
+    NewFolder(String),
+    /// Gives the folder with this id a new name.
+    RenameFolder(String, String),
+    /// Deletes the folder with this id.
+    DeleteFolder(String),
+    /// Reads the categories of this message and the ones the owner has set up; the answer lands
+    /// in the `Calendar` as `Categories`.
+    Categories(String),
+    /// Sets the categories of this message to exactly these; the answer lands as `CategoriesSet`.
+    SetCategories(String, Vec<String>),
     /// Sync this folder next.
     Folder(String),
     /// Fetch this message's body.
@@ -278,6 +293,8 @@ async fn serve(
         let mut wanted_moved = Vec::new();
         let mut contact_writes = Vec::new();
         let mut wanted_directory = None;
+        let mut folder_writes = Vec::new();
+        let mut category_requests = Vec::new();
         let (mut reads, mut flags, mut moves, mut sends, mut saves, mut drafts) = (
             Vec::new(),
             Vec::new(),
@@ -302,6 +319,12 @@ async fn serve(
                 Request::UpdateEvent(id, event, guests) => wanted_updated.push((id, event, guests)),
                 Request::RescheduleEvent(id, start, end) => wanted_moved.push((id, start, end)),
                 Request::SearchPeople(query) => wanted_directory = Some(query),
+                request @ (Request::NewFolder(_)
+                | Request::RenameFolder(..)
+                | Request::DeleteFolder(_)) => folder_writes.push(request),
+                request @ (Request::Categories(_) | Request::SetCategories(..)) => {
+                    category_requests.push(request)
+                }
                 request @ (Request::CreateContact(_)
                 | Request::UpdateContact(..)
                 | Request::DeleteContact(_)) => contact_writes.push(request),
@@ -426,6 +449,48 @@ async fn serve(
                 .map_err(|error| error.to_string());
             if let Ok(mut calendar) = calendar.lock() {
                 calendar.push(CalendarAnswer::Updated(id, result));
+            }
+        }
+        for request in folder_writes {
+            let result = match request {
+                Request::NewFolder(name) => mail.create_folder(&name, None).await.map(|_| ()),
+                Request::RenameFolder(id, name) => mail.rename_folder(&id, &name).await,
+                Request::DeleteFolder(id) => mail.delete_folder(&id).await,
+                _ => continue,
+            };
+            match result {
+                // The list of folders is read again now, not at the next round.
+                Ok(()) => {
+                    if let Err(error) = mail_sync::sync_folders(mail, store).await {
+                        say(status, format!("Could not read the folders: {error}"));
+                    }
+                }
+                Err(error) => say(status, format!("Could not change the folder: {error}")),
+            }
+        }
+        for request in category_requests {
+            let answer = match request {
+                Request::Categories(id) => {
+                    let result = async {
+                        let all = mail.master_categories().await?;
+                        let mine = mail.message(&id).await?.categories;
+                        Ok::<_, graph::Error>((all, mine))
+                    }
+                    .await
+                    .map_err(|error| error.to_string());
+                    CalendarAnswer::Categories(id, result)
+                }
+                Request::SetCategories(id, names) => {
+                    let result = mail
+                        .set_categories(&id, &names)
+                        .await
+                        .map_err(|error| error.to_string());
+                    CalendarAnswer::CategoriesSet(id, result)
+                }
+                _ => continue,
+            };
+            if let Ok(mut calendar) = calendar.lock() {
+                calendar.push(answer);
             }
         }
         for request in contact_writes {

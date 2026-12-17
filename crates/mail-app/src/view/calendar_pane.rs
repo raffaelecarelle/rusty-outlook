@@ -402,6 +402,14 @@ impl MailView {
                     }
                     changed = true;
                 }
+                CalendarAnswer::Categories(id, result) => {
+                    self.categories_read(&id, result);
+                    changed = true;
+                }
+                CalendarAnswer::CategoriesSet(id, result) => {
+                    self.categories_set(&id, result);
+                    changed = true;
+                }
                 CalendarAnswer::Directory(query, result) => {
                     self.directory_read(&query, result);
                     changed = true;

@@ -5,6 +5,7 @@
 mod calendar_pane;
 mod contact_form;
 mod event_form;
+mod organize;
 mod people_pane;
 
 use std::sync::{Arc, Mutex};
@@ -148,6 +149,11 @@ pub struct MailView {
     /// The contact being written, and where the deletion of the one on show stands.
     contact_form: Option<contact_form::ContactForm>,
     contact_delete: DeleteState,
+    /// The box where a folder's name is typed, and the state of deleting the open folder.
+    folder_name: Entity<InputState>,
+    folder_delete: DeleteState,
+    /// The categories of the open message, once the server said.
+    categories: Option<organize::MessageCategories>,
     /// People of the organization that Enter in the search box found, for the text it was asked.
     directory: Vec<graph::Contact>,
     directory_query: String,
@@ -250,6 +256,9 @@ impl MailView {
             selected_person: None,
             contact_form: None,
             contact_delete: DeleteState::Idle,
+            folder_name: cx.new(|cx| InputState::new(window, cx).placeholder("Folder name")),
+            folder_delete: DeleteState::Idle,
+            categories: None,
             directory: Vec::new(),
             directory_query: String::new(),
             directory_state: CalendarState::Idle,
@@ -1009,6 +1018,7 @@ impl MailView {
             let _ = wanted.send(Request::Folder(id.clone()));
         }
         self.folder = Some(id);
+        self.folder_delete = DeleteState::Idle;
         self.selected = None;
         self.limit = LIST_LIMIT;
         self.hits = None;
@@ -1069,6 +1079,7 @@ impl MailView {
         }
         // As Outlook does: opening a message reads it.
         self.set_read(id.clone(), true, cx);
+        self.load_categories(&id);
         self.selected = Some(id);
         self.body_lines = BODY_LINES;
         cx.notify();
@@ -1385,6 +1396,7 @@ impl MailView {
             .child(div().h(px(8.)))
             .child(section("Folders"))
             .children(all)
+            .child(self.folder_tools(cx))
     }
 
     fn pill(
@@ -1796,6 +1808,7 @@ impl MailView {
                     ),
             )
             .child(div().h(px(1.)).w_full().bg(theme::border()))
+            .children(self.categories_row(&message.id, cx))
             .children(self.attachment_row(&message.id, cx))
             .child(self.body(message, cx))
     }
@@ -4693,6 +4706,141 @@ mod tests {
         assert!(requests.try_recv().is_err());
         view.update(cx, |view, cx| view.set_flag("demo-1".into(), false, cx));
         assert_eq!(flagged(cx), before);
+    }
+
+    #[gpui_kit::test]
+    fn own_folders_are_made_renamed_and_deleted_and_messages_get_categories(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::sync::{CalendarAnswer, Request};
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        store
+            .replace_mail_folders(&[
+                store::MailFolderRecord {
+                    id: "f-inbox".into(),
+                    name: "Inbox".into(),
+                    parent_id: None,
+                    unread: 0,
+                    total: 0,
+                },
+                store::MailFolderRecord {
+                    id: "f-mine".into(),
+                    name: "Projects".into(),
+                    parent_id: None,
+                    unread: 0,
+                    total: 0,
+                },
+            ])
+            .unwrap();
+        let calendar = Arc::new(Mutex::new(Vec::new()));
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+            .with_calendar(calendar.clone())
+        });
+        let type_name = |cx: &mut gpui_kit::VisualTestContext, text: &'static str| {
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.folder_name
+                        .update(cx, |input, cx| input.set_value(text, window, cx))
+                })
+            })
+        };
+
+        // Nothing typed: nothing asked. A name typed: a folder is asked for.
+        view.update(cx, |view, cx| view.create_folder(cx));
+        assert!(requests.try_recv().is_err());
+        type_name(cx, " Taxes ");
+        view.update(cx, |view, cx| view.create_folder(cx));
+        match requests.try_recv() {
+            Ok(Request::NewFolder(name)) => assert_eq!(name, "Taxes"),
+            _ => panic!("expected a NewFolder request"),
+        }
+
+        // The Inbox is the server's own: no rename, no delete. The folder of the owner has both,
+        // and the deletion needs a second click.
+        view.update(cx, |view, cx| view.select_folder("f-inbox".into(), cx));
+        while requests.try_recv().is_ok() {}
+        view.update(cx, |view, cx| {
+            view.rename_folder(cx);
+            view.delete_folder(cx);
+        });
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| view.select_folder("f-mine".into(), cx));
+        while requests.try_recv().is_ok() {}
+        view.update(cx, |view, cx| view.rename_folder(cx));
+        match requests.try_recv() {
+            Ok(Request::RenameFolder(id, name)) => {
+                assert_eq!((id.as_str(), name.as_str()), ("f-mine", "Taxes"))
+            }
+            _ => panic!("expected a RenameFolder request"),
+        }
+        view.update(cx, |view, cx| view.delete_folder(cx));
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| view.delete_folder(cx));
+        match requests.try_recv() {
+            Ok(Request::DeleteFolder(id)) => assert_eq!(id, "f-mine"),
+            _ => panic!("expected a DeleteFolder request"),
+        }
+
+        // Opening a message asks for its categories; a click on one sends the whole new list.
+        view.update(cx, |view, cx| view.select_message("demo-1".into(), cx));
+        let mut asked = false;
+        while let Ok(request) = requests.try_recv() {
+            asked |= matches!(request, Request::Categories(id) if id == "demo-1");
+        }
+        assert!(asked);
+        calendar.lock().unwrap().push(CalendarAnswer::Categories(
+            "demo-1".into(),
+            Ok((vec!["Red".into(), "Work".into()], vec!["Work".into()])),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.update(cx, |view, cx| view.toggle_category("Red", cx));
+        match requests.try_recv() {
+            Ok(Request::SetCategories(id, names)) => {
+                assert_eq!(id, "demo-1");
+                assert_eq!(names, ["Work", "Red"]);
+            }
+            _ => panic!("expected a SetCategories request"),
+        }
+        view.update(cx, |view, cx| view.toggle_category("Work", cx));
+        match requests.try_recv() {
+            Ok(Request::SetCategories(_, names)) => assert_eq!(names, ["Red"]),
+            _ => panic!("expected a SetCategories request"),
+        }
+        // An answer for another message is dropped.
+        calendar.lock().unwrap().push(CalendarAnswer::Categories(
+            "other".into(),
+            Ok((vec!["Blue".into()], Vec::new())),
+        ));
+        view.update(cx, |view, cx| view.tick(false, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.categories.as_ref().unwrap().message, "demo-1")
+        });
+    }
+
+    #[test]
+    fn the_folders_the_mailbox_made_are_told_from_the_owners() {
+        use super::organize::{is_system_folder, toggled};
+        assert!(is_system_folder("Inbox"));
+        assert!(is_system_folder(" Posta Inviata "));
+        assert!(!is_system_folder("Projects"));
+        assert_eq!(toggled(&["a".into()], "b"), ["a", "b"]);
+        assert_eq!(toggled(&["a".into(), "b".into()], "a"), ["b"]);
     }
 
     #[gpui_kit::test]
