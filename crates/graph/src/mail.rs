@@ -490,6 +490,29 @@ impl OutlookMail {
         Ok(serde_json::from_value(answer.body)?)
     }
 
+    /// The `InternetMessageId` of a message and its internet headers (name, value), where the
+    /// thread headers (`In-Reply-To`, `References`) show.
+    pub async fn headers(&self, id: &str) -> Result<(Option<String>, Vec<(String, String)>)> {
+        let url = format!(
+            "{}?$select=InternetMessageId,InternetMessageHeaders",
+            message_url(id)
+        );
+        ensure_outlook_url(&url)?;
+        let answer = self
+            .session
+            .request(Method::Get, &url, &Scope::new(RESOURCE, READ_SCOPE), None)
+            .await?;
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let headers = answer.body["InternetMessageHeaders"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|header| Some((text(&header["Name"])?, text(&header["Value"])?)))
+            .collect();
+        Ok((text(&answer.body["InternetMessageId"]), headers))
+    }
+
     /// The attachments of a message, without their bytes.
     pub async fn attachments(&self, message: &str) -> Result<Vec<MailAttachment>> {
         let mut page: MailPage<MailAttachment> =

@@ -34,6 +34,10 @@ enum Command {
     /// Outlook: save a draft to the mailbox itself, change it, send it by its id, and check what is
     /// left in Drafts. Changes the mailbox: one mail to itself.
     MailDraftCheck,
+    /// Outlook: send a mail with a file to the mailbox itself, then a reply and a forward of it in
+    /// its thread, and check conversation, thread headers, forwarded file and leftover drafts.
+    /// Changes the mailbox: three mails to itself.
+    MailForwardCheck,
     /// Outlook: shows how the delta reports a deleted message. Reads one small folder to the end
     /// of a delta round, moves ONE of its `rusty-outlook selftest` mails to Deleted Items, reads
     /// the next round and prints the shape of what it brings (key names, never values).
@@ -99,6 +103,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::RestGet { .. }
             | Command::MailSelftest
             | Command::MailDraftCheck
+            | Command::MailForwardCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -117,6 +122,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::RestGet { .. }
         | Command::MailSelftest
         | Command::MailDraftCheck
+        | Command::MailForwardCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -420,6 +426,121 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     store.mail_message_count(&target.id)?
                 );
             }
+        }
+        Command::MailForwardCheck => {
+            let mail = graph::OutlookMail::new(session);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let subject = format!("rusty-outlook selftest forward {stamp}");
+            let me = mail.my_address().await?;
+            let wait_for = |wanted: String| {
+                let mail = &mail;
+                async move {
+                    for _ in 0..12 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let found = mail
+                            .messages("inbox", 10)
+                            .await?
+                            .items
+                            .into_iter()
+                            .find(|m| m.subject.as_deref() == Some(wanted.as_str()));
+                        if found.is_some() {
+                            return Ok::<_, Box<dyn std::error::Error>>(found);
+                        }
+                    }
+                    Ok(None)
+                }
+            };
+            mail.send(&graph::NewMail {
+                subject: subject.clone(),
+                body: "Original of the forward check. Safe to delete.".into(),
+                to: vec![me.clone()],
+                attachments: vec![graph::NewAttachment {
+                    name: "selftest.txt".into(),
+                    content_type: "text/plain".into(),
+                    bytes: SELFTEST_FILE.to_vec(),
+                }],
+                save_to_sent: false,
+                ..Default::default()
+            })
+            .await?;
+            let Some(original) = wait_for(subject.clone()).await? else {
+                println!("original did not arrive within 60 s");
+                return Ok(());
+            };
+            let (original_id, _) = mail.headers(&original.id).await?;
+            println!(
+                "original arrived, has an internet id: {}",
+                original_id.is_some()
+            );
+
+            // The reply and the forward, both in the thread of the original.
+            let thread = |kind| graph::Thread {
+                kind,
+                message_id: original.id.clone(),
+            };
+            let reply_subject = format!("Re: {subject}");
+            mail.send(&graph::NewMail {
+                subject: reply_subject.clone(),
+                body: "Reply of the forward check. Safe to delete.".into(),
+                to: vec![me.clone()],
+                thread: Some(thread(graph::ThreadKind::Reply)),
+                save_to_sent: true,
+                ..Default::default()
+            })
+            .await?;
+            let forward_subject = format!("Fw: {subject}");
+            mail.send(&graph::NewMail {
+                subject: forward_subject.clone(),
+                body: "Forward of the forward check. Safe to delete.".into(),
+                to: vec![me.clone()],
+                thread: Some(thread(graph::ThreadKind::Forward)),
+                save_to_sent: true,
+                ..Default::default()
+            })
+            .await?;
+            println!("reply and forward: accepted");
+
+            let has = |headers: &[(String, String)], name: &str, wanted: Option<&str>| {
+                headers.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case(name) && wanted.is_none_or(|id| value.contains(id))
+                })
+            };
+            if let Some(reply) = wait_for(reply_subject).await? {
+                let (_, headers) = mail.headers(&reply.id).await?;
+                println!(
+                    "reply: same conversation {}, In-Reply-To names the original {}, References names the original {}",
+                    reply.conversation_id == original.conversation_id,
+                    has(&headers, "In-Reply-To", original_id.as_deref()),
+                    has(&headers, "References", original_id.as_deref())
+                );
+            } else {
+                println!("reply did not arrive within 60 s");
+            }
+            if let Some(forward) = wait_for(forward_subject.clone()).await? {
+                let (_, headers) = mail.headers(&forward.id).await?;
+                let files = mail.attachments(&forward.id).await?;
+                println!(
+                    "forward: same conversation {}, carries the original file {}, In-Reply-To present {}, References present {}",
+                    forward.conversation_id == original.conversation_id,
+                    files
+                        .iter()
+                        .any(|f| f.is_file() && f.name == "selftest.txt"),
+                    has(&headers, "In-Reply-To", None),
+                    has(&headers, "References", None)
+                );
+            } else {
+                println!("forward did not arrive within 60 s");
+            }
+            let left = mail
+                .messages("drafts", 50)
+                .await?
+                .items
+                .iter()
+                .filter(|m| m.subject.as_deref().is_some_and(|s| s.contains(&subject)))
+                .count();
+            println!("drafts of this test left in Drafts: {left}");
         }
         Command::MailDraftCheck => {
             let mail = graph::OutlookMail::new(session);
