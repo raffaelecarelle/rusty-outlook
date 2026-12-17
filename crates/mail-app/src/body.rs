@@ -88,21 +88,73 @@ pub fn to_rich(
     Some(out)
 }
 
-/// Mail hides text (a preview line, Outlook-only blocks) with inline styles.
-fn hidden(element: ElementRef) -> bool {
-    let style: String = element
+/// The inline style without spaces, lowercase.
+fn style_of(element: ElementRef) -> String {
+    element
         .value()
         .attr("style")
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
-        .to_lowercase();
+        .to_lowercase()
+}
+
+/// Mail hides text (a preview line, Outlook-only blocks) with inline styles.
+fn hidden(element: ElementRef) -> bool {
+    let style = style_of(element);
     style.contains("display:none")
         || style.contains("visibility:hidden")
         || style.contains("mso-hide:all")
         || style.contains("font-size:0;")
         || style.ends_with("font-size:0")
+}
+
+/// A size in pixels: the `width` or `height` attribute, else the same in the inline style
+/// (`px` or `pt`; Outlook writes sizes only there).
+fn dimension(element: ElementRef, key: &str) -> Option<u16> {
+    if let Some(n) = element
+        .value()
+        .attr(key)
+        .and_then(|v| v.trim().parse().ok())
+    {
+        return Some(n);
+    }
+    let style = style_of(element);
+    let at = style
+        .match_indices(&format!("{key}:"))
+        // not max-width, line-height, ...
+        .find(|(i, _)| *i == 0 || style.as_bytes()[i - 1] == b';')?
+        .0
+        + key.len()
+        + 1;
+    let rest = &style[at..];
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let number: f32 = rest[..digits].parse().ok()?;
+    match rest[digits..].split(';').next()? {
+        "px" => Some(number as u16),
+        "pt" => Some((number * 4. / 3.) as u16),
+        _ => None,
+    }
+}
+
+/// A paragraph the mail itself closes up (Outlook writes one per line with margins of 0).
+fn tight(element: ElementRef) -> bool {
+    let style = style_of(element);
+    let mso = element
+        .value()
+        .attr("class")
+        .is_some_and(|c| c.starts_with("Mso"));
+    // "margin-bottom:0pt" is zero, "margin-bottom:0.5em" is not.
+    let zero = |key: &str| {
+        style
+            .split(key)
+            .skip(1)
+            .any(|rest| !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+    };
+    mso || zero("margin:0") || zero("margin-bottom:0")
 }
 
 fn escape(text: &str, out: &mut String) {
@@ -158,12 +210,9 @@ pub fn image_sources(content_type: &str, content: &str) -> Vec<String> {
         if value.name() != "img" || hidden(element) {
             continue;
         }
-        let tiny = ["width", "height"].iter().any(|key| {
-            value
-                .attr(key)
-                .and_then(|v| v.trim().parse::<u16>().ok())
-                .is_some_and(|n| n <= 2)
-        });
+        let tiny = ["width", "height"]
+            .iter()
+            .any(|key| dimension(element, key).is_some_and(|n| n <= 2));
         let src = value.attr("src").unwrap_or_default().trim();
         let lower = src.to_lowercase();
         if !tiny
@@ -192,7 +241,7 @@ fn clean(element: ElementRef, flat: bool, images: &HashMap<String, String>, out:
             out.push_str(url);
             out.push('"');
             for key in ["width", "height"] {
-                if let Some(n) = value.attr(key).and_then(|v| v.trim().parse::<u16>().ok()) {
+                if let Some(n) = dimension(element, key) {
                     out.push_str(&format!(" {key}=\"{n}\""));
                 }
             }
@@ -264,7 +313,7 @@ fn clean(element: ElementRef, flat: bool, images: &HashMap<String, String>, out:
         out.push('>');
     }
     // The renderer puts no space between paragraphs: a blank line after each.
-    if name == "p" {
+    if name == "p" && !tight(element) {
         out.push_str("<div>\u{a0}</div>");
     }
 }
@@ -361,6 +410,31 @@ mod tests {
             rich.contains("<img src=\"data:image/png;base64,QQ==\" width=\"120\" height=\"30\">")
         );
         assert_eq!(rich.matches("<img").count(), 1, "{rich}");
+    }
+
+    #[test]
+    fn a_paragraph_gets_a_blank_line_unless_the_mail_closes_it_up() {
+        let rich = |html: &str| to_rich("HTML", html, &HashMap::new()).unwrap();
+        assert!(rich("<p>a</p>").contains("</p><div>"));
+        assert!(rich("<p style=\"margin-top:0pt; margin-bottom:0pt\">a</p>").ends_with("</p>"));
+        assert!(rich("<p style=\"margin:0cm\">a</p>").ends_with("</p>"));
+        assert!(rich("<p class=\"MsoNormal\">a</p>").ends_with("</p>"));
+        assert!(rich("<p style=\"margin-bottom:0.5em\">a</p>").contains("</p><div>"));
+    }
+
+    #[test]
+    fn a_picture_size_can_come_from_the_style() {
+        let html = "<img src=\"cid:a\" style=\"width:237px; height:20.25pt\">\
+                    <img src=\"cid:b\" style=\"max-width:90px\">";
+        let images: HashMap<_, _> = ["cid:a", "cid:b"]
+            .map(|k| (k.to_owned(), "data:image/png;base64,QQ==".to_owned()))
+            .into();
+        let rich = to_rich("HTML", html, &images).unwrap();
+        assert!(rich.contains("width=\"237\" height=\"27\">"), "{rich}");
+        assert!(
+            rich.contains("<img src=\"data:image/png;base64,QQ==\">"),
+            "{rich}"
+        );
     }
 
     #[test]

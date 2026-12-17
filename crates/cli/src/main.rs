@@ -138,7 +138,7 @@ enum Command {
     MailInbox,
     /// Outlook: how the images in the newest inbox messages are referenced (counts only).
     MailImageCheck,
-    /// Outlook: writes the HTML body of the newest inbox message whose subject contains the text
+    /// Outlook: writes the HTML body of the newest inbox message whose subject or preview contains the text
     /// to a file, to reproduce a rendering problem on your own machine. Prints booleans only.
     MailHtmlDump {
         #[arg(long)]
@@ -1798,10 +1798,12 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
         Command::MailHtmlDump { subject, out } => {
             let mail = graph::OutlookMail::new(session);
             let page = mail.messages("inbox", 50).await?;
+            let wanted = subject.to_lowercase();
             let found = page.items.iter().find(|item| {
-                item.subject
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&subject.to_lowercase()))
+                [&item.subject, &item.body_preview].iter().any(|text| {
+                    text.as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(&wanted))
+                })
             });
             let body = match found {
                 Some(item) => mail.message(&item.id).await?.body,
