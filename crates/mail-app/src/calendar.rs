@@ -39,9 +39,17 @@ pub struct Event {
 impl Event {
     /// An event in the local time zone; `None` for one whose times do not parse.
     pub fn from_server(event: &CalendarEvent) -> Option<Event> {
+        // Checked live: a whole-day event comes back as midnight UTC of its dates, whatever the
+        // owner's zone, so its dates are read as they are; converting them would move the event
+        // to the day before for anyone west of Greenwich.
         let local = |time: &graph::EventTime| {
-            time.utc()
-                .map(|utc| utc.with_timezone(&Local).naive_local())
+            time.utc().map(|utc| {
+                if event.is_all_day {
+                    utc.naive_utc()
+                } else {
+                    utc.with_timezone(&Local).naive_local()
+                }
+            })
         };
         Some(Event {
             id: event.id.clone(),
@@ -740,6 +748,20 @@ mod tests {
         let placed = blocks(&[instant, before, after], day(0));
         assert_eq!(placed.len(), 1);
         assert_eq!((placed[0].from, placed[0].to), (8 * 60, 8 * 60 + 1));
+    }
+
+    #[test]
+    fn a_whole_day_event_keeps_the_dates_the_server_gives_in_any_zone() {
+        let server: CalendarEvent = serde_json::from_value(serde_json::json!({
+            "Id": "w", "Subject": "Holiday", "IsAllDay": true,
+            "Start": {"DateTime": "2026-12-21T00:00:00.0000000", "TimeZone": "UTC"},
+            "End": {"DateTime": "2026-12-22T00:00:00.0000000", "TimeZone": "UTC"}
+        }))
+        .unwrap();
+        let event = Event::from_server(&server).unwrap();
+        // Midnight to midnight on the very dates, not shifted by the zone of the machine.
+        assert_eq!(event.start.to_string(), "2026-12-21 00:00:00");
+        assert_eq!(event.end.to_string(), "2026-12-22 00:00:00");
     }
 
     #[test]

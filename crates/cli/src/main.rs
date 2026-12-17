@@ -57,6 +57,12 @@ enum Command {
         #[arg(long)]
         guests: bool,
     },
+    /// Outlook: in the DEFAULT calendar and WITHOUT attendees (no mail goes out) creates test
+    /// events days away: a whole-day one, a timed one with a reminder that is moved and given a
+    /// description, and a weekly series of three whose one occurrence is deleted and then the
+    /// whole series. Reads each back, deletes everything at the end whatever the checks say.
+    /// Prints booleans and counts only.
+    CalendarFeaturesCheck,
     /// Outlook: reads the list of calendars (own, shared) and the Microsoft 365 groups joined, and
     /// tries a few ways to read the events of a group calendar. Read only; prints counts, flags and
     /// status codes, never names or addresses.
@@ -145,7 +151,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
             | Command::CalendarList
             | Command::ContactsList
             | Command::PeopleSearch { .. }
-            | Command::PeopleSearch { .. }
+            | Command::CalendarFeaturesCheck
             | Command::MailSearch { .. }
             | Command::MailDeltaDeletion { .. }
             | Command::MailSync { .. }
@@ -171,6 +177,7 @@ async fn run(arguments: Arguments) -> BoxedResult<()> {
         | Command::CalendarList
         | Command::ContactsList
         | Command::PeopleSearch { .. }
+        | Command::CalendarFeaturesCheck
         | Command::MailSearch { .. }
         | Command::MailDeltaDeletion { .. }
         | Command::MailSync { .. } => {
@@ -879,6 +886,222 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 "gone from the calendar view: {}",
                 !week.iter().any(|e| e.id == id)
             );
+            checks?;
+        }
+        Command::CalendarFeaturesCheck => {
+            use chrono::{Datelike, Duration, Local, TimeZone};
+
+            let mail = graph::OutlookMail::new(session);
+            let source = graph::CalendarSource::Default;
+            let base = |days: i64, hour: u32| {
+                let day = chrono::Utc::now() + Duration::days(days);
+                chrono::Utc
+                    .with_ymd_and_hms(day.year(), day.month(), day.day(), hour, 0, 0)
+                    .single()
+                    .ok_or("no such time")
+            };
+            let blank = |subject: &str, start, end| graph::NewEvent {
+                subject: subject.into(),
+                start,
+                end,
+                location: "Selftest room".into(),
+                attendees: Vec::new(),
+                body: "Created by the selftest. Safe to delete.".into(),
+                all_day: false,
+                body_changed: false,
+                repeat: None,
+                reminder: None,
+            };
+            let mut made: Vec<String> = Vec::new();
+            let checks = async {
+                // 1. A whole-day event: local midnights, as the form sends them.
+                let first = Local::now().date_naive() + Duration::days(4);
+                let midnight = |day: chrono::NaiveDate| {
+                    Local
+                        .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+                        .earliest()
+                        .map(|t| t.with_timezone(&chrono::Utc))
+                        .ok_or("no such midnight")
+                };
+                let mut whole = blank(
+                    "rusty-outlook selftest whole day",
+                    midnight(first)?,
+                    midnight(first + Duration::days(1))?,
+                );
+                whole.all_day = true;
+                let id = mail.create_event_in(&source, &whole).await?;
+                made.push(id.clone());
+                println!("whole day: created");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let list = mail
+                    .events_in(
+                        &source,
+                        whole.start - Duration::days(1),
+                        whole.end + Duration::days(1),
+                    )
+                    .await?;
+                let back = list.iter().find(|e| e.id == id);
+                println!(
+                    "whole day: flag kept: {}",
+                    back.is_some_and(|e| e.is_all_day)
+                );
+                println!(
+                    "whole day: on one day only: {}",
+                    back.is_some_and(|e| e.end.utc() == Some(whole.end))
+                );
+                if let Some(e) = back {
+                    let hours = |a: Option<chrono::DateTime<chrono::Utc>>,
+                                 b: chrono::DateTime<chrono::Utc>| {
+                        a.map(|a| (a - b).num_minutes() as f64 / 60.0)
+                    };
+                    println!(
+                        "whole day: start off by (hours): {:?}",
+                        hours(e.start.utc(), whole.start)
+                    );
+                    println!(
+                        "whole day: end off by (hours): {:?}",
+                        hours(e.end.utc(), whole.end)
+                    );
+                    println!(
+                        "whole day: length (hours): {:?}",
+                        e.start
+                            .utc()
+                            .zip(e.end.utc())
+                            .map(|(a, b)| (b - a).num_hours())
+                    );
+                }
+                mail.delete_event(&id).await?;
+                made.retain(|m| m != &id);
+                println!("whole day: deleted");
+
+                // 2. A timed event with a reminder; moved; described.
+                let start = base(3, 3)?;
+                let mut timed = blank(
+                    "rusty-outlook selftest timed",
+                    start,
+                    start + Duration::minutes(30),
+                );
+                timed.reminder = Some(10);
+                let id = mail.create_event_in(&source, &timed).await?;
+                made.push(id.clone());
+                println!("timed: created");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let list = mail
+                    .events_in(
+                        &source,
+                        start - Duration::hours(1),
+                        start + Duration::hours(2),
+                    )
+                    .await?;
+                let back = list.iter().find(|e| e.id == id);
+                println!(
+                    "timed: reminder kept: {}",
+                    back.is_some_and(
+                        |e| e.is_reminder_on && e.reminder_minutes_before_start == Some(10)
+                    )
+                );
+                mail.reschedule_event(&id, start + Duration::hours(2), start + Duration::hours(3))
+                    .await?;
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let detail = mail.event(&id).await?;
+                println!(
+                    "timed: moved (UTC): {}",
+                    detail.start.utc() == Some(start + Duration::hours(2))
+                        && detail.end.utc() == Some(start + Duration::hours(3))
+                );
+                println!(
+                    "timed: title, place and text kept by the move: {}",
+                    detail.subject.as_deref() == Some(timed.subject.as_str())
+                        && detail
+                            .location
+                            .as_ref()
+                            .is_some_and(|l| l.display_name == "Selftest room")
+                        && detail
+                            .body
+                            .as_ref()
+                            .is_some_and(|b| b.content.contains("Safe to delete"))
+                );
+                let mut described = blank(
+                    "rusty-outlook selftest timed",
+                    start + Duration::hours(2),
+                    start + Duration::hours(3),
+                );
+                described.body = "New description from the selftest".into();
+                described.body_changed = true;
+                mail.update_event(&id, &described, None).await?;
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let detail = mail.event(&id).await?;
+                println!(
+                    "timed: description replaced: {}",
+                    detail
+                        .body
+                        .as_ref()
+                        .is_some_and(|b| b.content.contains("New description"))
+                );
+                mail.delete_event(&id).await?;
+                made.retain(|m| m != &id);
+                println!("timed: deleted");
+
+                // 3. A weekly series of three, from the day after tomorrow.
+                let start = base(5, 3)?;
+                let mut series = blank(
+                    "rusty-outlook selftest series",
+                    start,
+                    start + Duration::minutes(15),
+                );
+                series.reminder = Some(5);
+                series.repeat = Some(graph::Repeat {
+                    every: graph::Every::Week,
+                    until: Some(
+                        (start + Duration::days(14))
+                            .with_timezone(&Local)
+                            .date_naive(),
+                    ),
+                });
+                let master = mail.create_event_in(&source, &series).await?;
+                made.push(master.clone());
+                println!("series: created");
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let (from, to) = (start - Duration::hours(2), start + Duration::days(16));
+                let window = || mail.events_in(&source, from, to);
+                let occurrences = |list: &[graph::CalendarEvent]| {
+                    list.iter()
+                        .filter(|e| e.series_master_id.as_deref() == Some(master.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                let list = window().await?;
+                let mine = occurrences(&list);
+                println!("series: occurrences read: {}", mine.len());
+                println!(
+                    "series: reminder on every occurrence: {}",
+                    !mine.is_empty() && mine.iter().all(|e| e.is_reminder_on)
+                );
+                if let Some(second) = mine.get(1) {
+                    mail.delete_event(&second.id).await?;
+                    println!("series: one occurrence deleted");
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    let left = occurrences(&window().await?).len();
+                    println!("series: occurrences left: {left}");
+                }
+                mail.delete_event(&master).await?;
+                made.retain(|m| m != &master);
+                println!("series: whole series deleted by its master id");
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                println!(
+                    "series: nothing left: {}",
+                    occurrences(&window().await?).is_empty()
+                );
+                Ok::<_, Box<dyn std::error::Error>>(())
+            }
+            .await;
+            // Whatever happened above, what is still around is deleted.
+            for id in made {
+                match mail.delete_event(&id).await {
+                    Ok(()) => println!("cleanup: deleted a leftover"),
+                    Err(error) => println!("cleanup: could not delete a leftover: {error}"),
+                }
+            }
             checks?;
         }
         Command::CalendarRespondCheck => {
