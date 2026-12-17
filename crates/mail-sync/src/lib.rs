@@ -137,7 +137,7 @@ fn split(folder_id: &str, items: Vec<MailMessage>) -> (Vec<MailMessageRecord>, V
     let mut removed = Vec::new();
     for message in items {
         if message.is_removed() {
-            removed.push(message.id);
+            removed.push(message.bare_id().to_owned());
         } else {
             upserts.push(record(folder_id, message));
         }
@@ -317,7 +317,7 @@ mod tests {
             Ok(page(
                 vec![
                     message("a", true, T1),
-                    json!({"id": "b", "reason": "deleted"}),
+                    json!({"@odata.context": "c", "id": "Messages('b')", "reason": "deleted"}),
                 ],
                 None,
                 Some("d2"),

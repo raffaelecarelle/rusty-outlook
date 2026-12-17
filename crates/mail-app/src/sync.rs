@@ -196,7 +196,7 @@ async fn serve(
         }
         for (id, target) in moves {
             match mail.move_to(&id, target.well_known()).await {
-                Ok(()) => {
+                Ok(_) => {
                     let _ = store.remove_mail(&id);
                 }
                 Err(error) => say(status, format!("Could not move the message: {error}")),

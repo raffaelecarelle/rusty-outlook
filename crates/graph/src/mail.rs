@@ -120,6 +120,15 @@ impl MailMessage {
             .is_some_and(|flag| flag.flag_status == "Flagged")
     }
 
+    /// The id to look the message up by. A deleted item in a delta round carries it as an OData
+    /// key, `Messages('<id>')` (checked live 2026-12-17), which names no cached row.
+    pub fn bare_id(&self) -> &str {
+        self.id
+            .strip_prefix("Messages('")
+            .and_then(|rest| rest.strip_suffix("')"))
+            .unwrap_or(&self.id)
+    }
+
     pub fn is_removed(&self) -> bool {
         self.removed.is_some() || self.reason.is_some()
     }
@@ -495,11 +504,13 @@ impl OutlookMail {
     }
 
     /// Moves a message to a folder given by id or well-known name (`DeletedItems`, `Archive`).
-    /// The moved message gets a new id; the delta round of the target folder brings it in.
-    pub async fn move_to(&self, id: &str, destination: &str) -> Result<()> {
+    /// The moved message gets a new id (returned when the server says it); the delta round of the
+    /// target folder brings it in.
+    pub async fn move_to(&self, id: &str, destination: &str) -> Result<Option<String>> {
         let url = move_url(id);
         ensure_outlook_url(&url)?;
-        self.session
+        let answer = self
+            .session
             .request(
                 Method::Post,
                 &url,
@@ -507,7 +518,7 @@ impl OutlookMail {
                 Some(json!({ "DestinationId": destination })),
             )
             .await?;
-        Ok(())
+        Ok(answer.body["Id"].as_str().map(str::to_owned))
     }
 
     pub async fn mark_read(&self, id: &str, read: bool) -> Result<()> {
@@ -637,7 +648,7 @@ mod tests {
                  "HasAttachments": true, "Importance": "Normal",
                  "Flag": {"FlagStatus": "Flagged"},
                  "Body": {"ContentType": "HTML", "Content": "<p>Hi</p>"}},
-                {"id": "m2", "reason": "deleted"}
+                {"@odata.context": "x", "id": "Messages('m2')", "reason": "deleted"}
             ],
             "@odata.nextLink": "https://outlook.office.com/api/v2.0/me/x?$skip=50"
         }))
@@ -652,7 +663,11 @@ mod tests {
         assert!(first.is_flagged() && !page.items[1].is_flagged());
         assert!(!first.is_removed());
         assert!(page.items[1].is_removed());
-        assert_eq!(page.items[1].id, "m2");
+        // The real shape of a deleted item: the id is an OData key.
+        assert_eq!(
+            (page.items[0].bare_id(), page.items[1].bare_id()),
+            ("m1", "m2")
+        );
         assert!(page.next_link.is_some() && page.delta_link.is_none());
     }
 

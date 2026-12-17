@@ -36,6 +36,12 @@ enum Command {
     /// the next round and prints the shape of what it brings (key names, never values).
     MailDeltaDeletion {
         folder: String,
+        /// Well-known name or id of the folder the mail is moved to.
+        #[arg(long, default_value = "DeletedItems")]
+        to: String,
+        /// First move the newest selftest mail of the Inbox into the folder, so there is one to move.
+        #[arg(long)]
+        seed_from_inbox: bool,
     },
     /// Outlook: search every folder on the server; counts only, no subjects or senders.
     MailSearch {
@@ -217,7 +223,11 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 );
             }
         }
-        Command::MailDeltaDeletion { folder } => {
+        Command::MailDeltaDeletion {
+            folder,
+            to,
+            seed_from_inbox,
+        } => {
             let mail = graph::OutlookMail::new(session);
             let wanted = folder.to_lowercase();
             let target = mail
@@ -232,6 +242,27 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     target.display_name
                 )
                 .into());
+            }
+            if seed_from_inbox {
+                let inbox = mail.inbox_id().await?;
+                let seed = mail
+                    .search("rusty-outlook selftest")
+                    .await?
+                    .into_iter()
+                    .find(|m| {
+                        m.parent_folder_id.as_deref() == Some(inbox.as_str())
+                            && m.subject
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("rusty-outlook selftest"))
+                    });
+                match seed {
+                    Some(seed) => {
+                        mail.move_to(&seed.id, &target.id).await?;
+                        println!("seeded: moved one selftest mail from the inbox into the folder");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    None => return Err("no selftest mail in the inbox to seed with".into()),
+                }
             }
             // A round ends only at an empty page (see `mail-sync`); collect what it carries.
             let round =
@@ -272,8 +303,8 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 return Ok(());
             };
             let id = victim["Id"].as_str().unwrap_or_default().to_owned();
-            mail.move_to(&id, "DeletedItems").await?;
-            println!("moved one selftest message to Deleted Items");
+            let new_id = mail.move_to(&id, &to).await?.unwrap_or_default();
+            println!("moved one selftest message out of the folder");
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let (items, _) = round(Some(link)).await?;
             println!("round 2: {} items", items.len());
@@ -291,6 +322,50 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                 }
                 let same = item["Id"].as_str().or(item["id"].as_str()) == Some(id.as_str());
                 println!("  is the moved message's id: {same}");
+                let got = item["id"]
+                    .as_str()
+                    .or(item["Id"].as_str())
+                    .unwrap_or_default();
+                let bare = got
+                    .strip_prefix("Messages('")
+                    .and_then(|rest| rest.strip_suffix("')"))
+                    .unwrap_or(got);
+                println!(
+                    "  the key's inner id equals the old list id: {}",
+                    bare == id
+                );
+                let prefix = id
+                    .chars()
+                    .zip(got.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let suffix = id
+                    .chars()
+                    .rev()
+                    .zip(got.chars().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                println!(
+                    "  deleted id equals the new id from the move answer: {}",
+                    got == new_id
+                );
+                match mail.message(got).await {
+                    Ok(found) => println!(
+                        "  the deleted id still resolves to a message; its id equals the new id: {}",
+                        found.id == new_id
+                    ),
+                    Err(error) => println!("  the deleted id does not resolve: {error}"),
+                }
+                match mail.message(&id).await {
+                    Ok(_) => println!("  the old list id still resolves"),
+                    Err(error) => println!("  the old list id does not resolve: {error}"),
+                }
+                println!(
+                    "  id lengths {} vs {}, common prefix {prefix}, common suffix {suffix}, equal ignoring case: {}",
+                    id.len(),
+                    got.len(),
+                    id.eq_ignore_ascii_case(got)
+                );
             }
         }
         Command::MailSearch { query } => {
