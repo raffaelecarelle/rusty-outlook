@@ -747,6 +747,8 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     body: String::new(),
                 };
                 mail.update_event(&id, &changed, None).await?;
+                // The server may answer a read right after a write with the old copy.
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 println!("updated: ok");
                 let back = mail.event(&id).await?;
                 println!(
@@ -777,6 +779,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                     };
                     mail.update_event(&id, &changed, Some(&[guest("Optional")]))
                         .await?;
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                     let back = mail.event(&id).await?;
                     println!("guest added: {}", back.attendees.len() == 1);
                     println!(
@@ -790,6 +793,7 @@ async fn outlook_command(command: Command, session: Session) -> BoxedResult<()> 
                         back.subject.as_deref() == Some(changed.subject.as_str())
                     );
                     mail.update_event(&id, &changed, Some(&[])).await?;
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                     let back = mail.event(&id).await?;
                     println!("guest removed: {}", back.attendees.is_empty());
                 }
