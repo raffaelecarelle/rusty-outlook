@@ -20,16 +20,31 @@ pub fn file_name(name: &str) -> String {
             c => c,
         })
         .collect();
+    // Windows also drops trailing dots and spaces, so `a.` would land as `a`.
     let clean: String = clean
         .trim()
         .trim_start_matches('.')
         .chars()
         .take(150)
         .collect();
+    let clean = clean.trim_end_matches(['.', ' ']);
+    // Device names (`CON`, `NUL.txt`, `com1`, …) open a device on Windows, not a file.
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        });
     if clean.is_empty() {
         "attachment".into()
+    } else if device {
+        format!("_{clean}")
     } else {
-        clean
+        clean.to_owned()
     }
 }
 
@@ -91,6 +106,18 @@ pub fn size_label(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_device_names_and_trailing_dots_are_made_safe() {
+        assert_eq!(file_name("NUL"), "_NUL");
+        assert_eq!(file_name("con.txt"), "_con.txt");
+        assert_eq!(file_name("Com1.log"), "_Com1.log");
+        assert_eq!(file_name("report."), "report");
+        assert_eq!(file_name("report. . "), "report");
+        // Near misses stay as they are.
+        assert_eq!(file_name("console.txt"), "console.txt");
+        assert_eq!(file_name("com10.txt"), "com10.txt");
+    }
 
     #[test]
     fn names_cannot_leave_the_folder_or_hide() {
