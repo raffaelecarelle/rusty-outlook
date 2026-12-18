@@ -10,29 +10,87 @@ use graph::{
     CalendarCatalog, CalendarEvent, CalendarSource, EventDetail, MailAttachment, MailMessage,
     MailRecipient, NewEvent, NewMail, OutlookMail, Rsvp,
 };
-use store::Store;
+use store::{RENDERED_CAP, Rendered, Store};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
-use crate::{attachment, body, images};
+use crate::{attachment, body, images, prepare};
 
 /// What the header shows next to the folder name: empty when idle.
 pub type Status = Arc<Mutex<String>>;
 /// Result of the last send or draft save: `None` while it runs or before any. A save answers
 /// with the draft's id.
 pub type Outbox = Arc<Mutex<Option<Result<Option<String>, String>>>>;
-/// A loaded message body: always as text (to quote and to notify), and for HTML mail also the
-/// cleaned HTML the reading pane shows with its formatting.
-#[derive(Debug, Clone, Default)]
+/// A loaded message body: always as text (to quote and to notify). An HTML mail also has the
+/// document for the layout engine (`prepared`) and a simplified copy (`html`) for when the
+/// engine is not there.
+#[derive(Debug, Clone)]
 pub struct Body {
     pub text: String,
+    pub prepared: Option<String>,
     pub html: Option<String>,
+    /// False while the pictures of the web are still being fetched.
+    pub complete: bool,
 }
-impl From<String> for Body {
-    fn from(text: String) -> Self {
-        Self { text, html: None }
+
+impl Default for Body {
+    fn default() -> Self {
+        Body::from(String::new())
     }
 }
+
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            prepared: None,
+            html: None,
+            complete: true,
+        }
+    }
+}
+
+impl Body {
+    /// An HTML mail from its prepared document (see `prepare::prepare`).
+    pub fn html(text: String, prepared: String, complete: bool) -> Self {
+        let html = body::to_rich("HTML", &prepared, &prepare::embedded_pictures(&prepared));
+        Self {
+            text,
+            prepared: Some(prepared),
+            html,
+            complete,
+        }
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// The body kept for this message, if the cache has it.
+fn cached_body(store: &Store, id: &str, now: i64) -> Option<Body> {
+    let row = store.rendered_get(id, now).ok()??;
+    Some(Body::html(row.text, row.prepared, row.complete))
+}
+
+/// Keeps an HTML body for good. A draft is never kept (it changes), nor a mail with no HTML.
+fn cache_body(store: &Store, id: &str, body: &Body, is_draft: bool, now: i64) {
+    let Some(prepared) = &body.prepared else {
+        return;
+    };
+    if is_draft {
+        return;
+    }
+    let row = Rendered {
+        prepared: prepared.clone(),
+        text: body.text.clone(),
+        complete: body.complete,
+    };
+    let _ = store.rendered_put(id, &row, now, RENDERED_CAP);
+}
+
 /// Bodies by message id, or why one could not be loaded.
 pub type Bodies = Arc<Mutex<HashMap<String, Result<Body, String>>>>;
 /// A draft as the composer needs it to continue editing.
@@ -150,6 +208,9 @@ pub enum Request {
     Folder(String),
     /// Fetch this message's body.
     Body(String),
+    /// Get these messages ready in the background (body and attached pictures, no web
+    /// pictures), so they open at once. Dropped when anything else is waiting.
+    Prepare(Vec<String>),
     /// Write the read flag to the server. The cache is already updated; a failure undoes it.
     Read(String, bool),
     /// Write the flag to the server. The cache is already updated; a failure undoes it.
@@ -360,6 +421,7 @@ async fn serve(
         let (mut wanted_folder, mut wanted_body, mut wanted_search, mut wanted_draft) =
             (None, None, None, None);
         let mut wanted_events = None;
+        let mut wanted_prepare: Vec<String> = Vec::new();
         let mut wanted_list = false;
         let mut wanted_people = false;
         let mut wanted_detail = None;
@@ -385,6 +447,7 @@ async fn serve(
             match request {
                 Request::Folder(id) => wanted_folder = Some(id),
                 Request::Body(id) => wanted_body = Some(id),
+                Request::Prepare(ids) => wanted_prepare = ids,
                 Request::Search(query) => wanted_search = Some(query),
                 Request::Events(from, to, sources) => wanted_events = Some((from, to, sources)),
                 Request::Calendars => wanted_list = true,
@@ -650,73 +713,182 @@ async fn serve(
         if let Some(id) = wanted_folder {
             let _ = folder.send(Some(id));
         }
-        let Some(id) = wanted_body else { continue };
+        let Some(id) = wanted_body else {
+            for id in wanted_prepare {
+                if !requests.is_empty() {
+                    break;
+                }
+                prepare_one(mail, store, &id, bodies).await;
+            }
+            continue;
+        };
         let known = bodies
             .lock()
-            .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(_))));
+            .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(body)) if body.complete));
         if known {
             continue;
         }
-        let outcome = match mail.message(&id).await {
-            Ok(message) => {
-                let html = message
-                    .body
-                    .as_ref()
-                    .map_or(String::new(), |body| body.content.clone());
-                let kind = message
-                    .body
-                    .as_ref()
-                    .map_or(String::new(), |body| body.content_type.clone());
-                let wanted = body::image_sources(&kind, &html);
-                // Pictures sent along are attachments the server does not count in
-                // `HasAttachments`, so a `cid:` picture asks for the list too.
-                let listed = if message.has_attachments == Some(true)
-                    || wanted
-                        .iter()
-                        .any(|src| src.to_lowercase().starts_with("cid:"))
-                {
-                    match mail.attachments(&id).await {
-                        Ok(list) => list,
-                        Err(error) => {
-                            say(status, format!("Could not list the attachments: {error}"));
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
-                // Before the body, so one redraw shows both.
-                if message.has_attachments == Some(true) {
-                    let files = listed
-                        .iter()
-                        .filter(|file| file.is_file() && !file.is_inline)
-                        .cloned()
-                        .collect();
-                    if let Ok(mut attachments) = attachments.lock() {
-                        attachments.insert(id.clone(), files);
-                    }
-                }
-                let images = if wanted.is_empty() {
-                    Default::default()
-                } else {
-                    // Until the cache-first flow (see `images::load`), wait for all of them.
-                    let wait = std::time::Duration::from_secs(20);
-                    images::load(mail, &id, &wanted, &listed, wait, wait, |_| {}).await
-                };
-                Ok(message
-                    .body
-                    .map(|body| Body {
-                        text: body::to_text(&body.content_type, &body.content),
-                        html: body::to_rich(&body.content_type, &body.content, &images),
-                    })
-                    .unwrap_or_default())
+        open_body(mail, store, &id, bodies, attachments, status).await;
+    }
+}
+
+/// Wait this long for the web pictures before showing the mail without the missing ones.
+const PICTURES_FIRST: Duration = Duration::from_millis(1500);
+/// Give up on the web pictures that are still missing after this long.
+const PICTURES_TOTAL: Duration = Duration::from_secs(20);
+
+fn publish(bodies: &Bodies, id: &str, body: Result<Body, String>) {
+    if let Ok(mut bodies) = bodies.lock() {
+        bodies.insert(id.to_owned(), body);
+    }
+}
+
+fn is_cid(src: &str) -> bool {
+    src.get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("cid:"))
+}
+
+/// Remembers the file attachments of a message (not the pictures sent along) for the list.
+fn remember_files(attachments: &Attachments, id: &str, listed: &[MailAttachment]) {
+    let files = listed
+        .iter()
+        .filter(|file| file.is_file() && !file.is_inline)
+        .cloned()
+        .collect();
+    if let Ok(mut attachments) = attachments.lock() {
+        attachments.insert(id.to_owned(), files);
+    }
+}
+
+/// Puts the body of `id` in `bodies`: from the cache when it is there, else from the server
+/// (kept for next time). A body whose web pictures are still coming goes in first without
+/// them, then complete.
+async fn open_body(
+    mail: &OutlookMail,
+    store: &Store,
+    id: &str,
+    bodies: &Bodies,
+    attachments: &Attachments,
+    status: &Status,
+) {
+    let cached = cached_body(store, id, now());
+    if let Some(body) = &cached {
+        publish(bodies, id, Ok(body.clone()));
+        if body.complete {
+            // The file list is not kept: it is read again when the message has any.
+            let has_files = store
+                .mail_messages_by_ids(&[id.to_owned()])
+                .ok()
+                .and_then(|found| found.first().map(|record| record.has_attachments))
+                .unwrap_or(false);
+            if has_files && let Ok(listed) = mail.attachments(id).await {
+                remember_files(attachments, id, &listed);
             }
-            Err(error) => Err(error.to_string()),
-        };
-        if let Ok(mut bodies) = bodies.lock() {
-            bodies.insert(id, outcome);
+            return;
         }
     }
+    let message = match mail.message(id).await {
+        Ok(message) => message,
+        Err(error) => {
+            if cached.is_none() {
+                publish(bodies, id, Err(error.to_string()));
+            }
+            return;
+        }
+    };
+    let is_draft = message.is_draft();
+    let has_files = message.has_attachments == Some(true);
+    let Some(content) = message.body else {
+        publish(bodies, id, Ok(Body::default()));
+        return;
+    };
+    let wanted = body::image_sources(&content.content_type, &content.content);
+    // Pictures sent along are attachments the server does not count in `HasAttachments`, so a
+    // `cid:` picture asks for the list too.
+    let listed = if has_files || wanted.iter().any(|src| is_cid(src)) {
+        match mail.attachments(id).await {
+            Ok(list) => list,
+            Err(error) => {
+                say(status, format!("Could not list the attachments: {error}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    // Before the body, so one redraw shows both.
+    if has_files {
+        remember_files(attachments, id, &listed);
+    }
+    let text = body::to_text(&content.content_type, &content.content);
+    let build = |images: &HashMap<String, String>, complete: bool| {
+        prepare::prepare(&content.content_type, &content.content, images)
+            .map(|prepared| Body::html(text.clone(), prepared, complete))
+    };
+    let images = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        images::load(
+            mail,
+            id,
+            &wanted,
+            &listed,
+            PICTURES_FIRST,
+            PICTURES_TOTAL,
+            |partial| {
+                if let Some(body) = build(partial, false) {
+                    publish(bodies, id, Ok(body));
+                }
+            },
+        )
+        .await
+    };
+    let body = build(&images, true).unwrap_or_else(|| Body::from(text.clone()));
+    cache_body(store, id, &body, is_draft, now());
+    publish(bodies, id, Ok(body));
+}
+
+/// Gets a message ready without opening it: its body and the pictures sent along. The web
+/// pictures wait for the day it is opened (fetching them now would tell the sender it was
+/// read). Nothing is shown to the user; the result lands in the cache and in `bodies`.
+async fn prepare_one(mail: &OutlookMail, store: &Store, id: &str, bodies: &Bodies) {
+    let have = bodies
+        .lock()
+        .is_ok_and(|bodies| matches!(bodies.get(id), Some(Ok(_))));
+    if have {
+        return;
+    }
+    if let Some(body) = cached_body(store, id, now()) {
+        publish(bodies, id, Ok(body));
+        return;
+    }
+    let Ok(message) = mail.message(id).await else {
+        return;
+    };
+    if message.is_draft() {
+        return;
+    }
+    let Some(content) = message.body else { return };
+    if !content.content_type.eq_ignore_ascii_case("html") {
+        return;
+    }
+    let wanted = body::image_sources(&content.content_type, &content.content);
+    let (cids, web): (Vec<String>, Vec<String>) = wanted.into_iter().partition(|src| is_cid(src));
+    let images = if cids.is_empty() {
+        HashMap::new()
+    } else {
+        match mail.attachments(id).await {
+            Ok(listed) => images::load_cid(mail, id, &cids, &listed).await,
+            Err(_) => HashMap::new(),
+        }
+    };
+    let text = body::to_text(&content.content_type, &content.content);
+    let Some(prepared) = prepare::prepare(&content.content_type, &content.content, &images) else {
+        return;
+    };
+    let body = Body::html(text, prepared, web.is_empty());
+    cache_body(store, id, &body, false, now());
+    publish(bodies, id, Ok(body));
 }
 
 /// Downloads one attachment into the Downloads folder; the text says how it went.
@@ -802,6 +974,67 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn cached_body_returns_none_for_unknown_and_some_for_stored() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(cached_body(&store, "m", 1).is_none());
+        let body = Body::html("testo".into(), "<p>x</p>".into(), true);
+        cache_body(&store, "m", &body, false, 5);
+        let back = cached_body(&store, "m", 6).unwrap();
+        assert_eq!(back.text, "testo");
+        assert_eq!(back.prepared.as_deref(), Some("<p>x</p>"));
+        assert!(back.complete);
+        assert!(back.html.is_some());
+    }
+
+    #[test]
+    fn a_draft_is_not_cached() {
+        let store = Store::open_in_memory().unwrap();
+        cache_body(
+            &store,
+            "d",
+            &Body::html("t".into(), "<p>x</p>".into(), true),
+            true,
+            5,
+        );
+        assert!(cached_body(&store, "d", 6).is_none());
+    }
+
+    #[test]
+    fn an_incomplete_row_is_returned_but_flagged() {
+        let store = Store::open_in_memory().unwrap();
+        cache_body(
+            &store,
+            "m",
+            &Body::html("t".into(), "<p>x</p>".into(), false),
+            false,
+            5,
+        );
+        assert!(!cached_body(&store, "m", 6).unwrap().complete);
+    }
+
+    #[test]
+    fn plain_text_mail_has_no_prepared_and_is_complete() {
+        let store = Store::open_in_memory().unwrap();
+        let body = Body::from("ciao".to_owned());
+        assert!(body.prepared.is_none() && body.complete);
+        cache_body(&store, "t", &body, false, 5);
+        assert!(cached_body(&store, "t", 6).is_none());
+    }
+
+    #[test]
+    fn the_fallback_html_keeps_the_pictures_of_the_prepared_mail() {
+        let images = HashMap::from([("cid:l".to_owned(), "data:image/png;base64,QQ==".to_owned())]);
+        let prepared =
+            crate::prepare::prepare("HTML", "<p>a</p><img src=\"cid:l\">", &images).unwrap();
+        let body = Body::html("a".into(), prepared, true);
+        assert!(
+            body.html
+                .unwrap()
+                .contains("<img src=\"data:image/png;base64,QQ==\">")
+        );
+    }
 
     #[test]
     fn a_draft_is_opened_with_every_recipient_and_a_plain_body() {

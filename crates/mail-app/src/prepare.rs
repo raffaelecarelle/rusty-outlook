@@ -105,6 +105,21 @@ pub fn prepare(
     ))
 }
 
+/// The `data:` pictures of an already prepared mail, each mapped to itself: what the simplified
+/// renderer (`body::to_rich`) needs to keep them.
+pub fn embedded_pictures(prepared: &str) -> HashMap<String, String> {
+    let document = Html::parse_document(prepared);
+    document
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|element| element.value().name() == "img")
+        .filter_map(|element| element.value().attr("src"))
+        .filter(|src| picture_data(src))
+        .map(|src| (src.to_owned(), src.to_owned()))
+        .collect()
+}
+
 fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
@@ -428,6 +443,17 @@ mod tests {
         assert!(
             out.find("body{margin:0}").unwrap() < out.find("p{color:red}").unwrap(),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn embedded_pictures_lists_the_data_urls() {
+        let html = "<img src=\"data:image/png;base64,QQ==\"><img src=\"https://x/y.png\">";
+        let found = super::embedded_pictures(html);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found["data:image/png;base64,QQ=="],
+            "data:image/png;base64,QQ=="
         );
     }
 

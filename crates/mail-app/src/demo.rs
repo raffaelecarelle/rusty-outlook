@@ -72,13 +72,14 @@ pub fn fill(store: &Store, bodies: &Bodies) {
             <tr><td><a href=\"https://example.com\">Read more</a></td></tr></table></td></tr></table>";
         // A picture as the sync thread hands it over: a data URL.
         let images = [("cid:demo-logo".to_owned(), "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAAAgCAMAAACioYPHAAAB41BMVEUac9BOk9r////7/P7j7fmkx+wvgNRHj9nl7/mMuOdQlNuSvOhLkdpEjNioyu3i7fn3+v3v9fvP4fWJt+YieNF2q+KBsuU7h9amyOzR4/Xy9/zr8vrL3/SPuugqfNPh7PiszO7B2fLt9Pvn8PpNktqdw+qcwurc6vcbdNCEtOX5+/3o8fq81vHN4PT2+v1JkNmQu+i+1/Hp8frz9/xUltt/seT8/f7w9vwne9Kvzu7m8PpBi9iYwOnf6/hKkNkdddD6/P4/iteMuedVl9x1q+Lx9vw8h9eKt+eLuOeuze5Oktr+/v7g7PgletJmod/D2vI9iNctf9R7ruSbwur2+f3s8/uawerW5vaWv+m91vFjoN/G3PNYmdyfxOt6reMid9GRvOjI3fMoe9JSldvC2vLk7/mAseVpo+Dk7vlGjdlupuF3rOOGteY2hNVAitfJ3vMgdtFdnN2hxesuf9T9/f6Xv+nO4fXK3/Stze5GjtnF2/M1hNWFtOZCi9iexOvT5PbH3PMjedJnot/0+PwwgNSVvulgnd58r+SHteYygdTe6/hlod/X5vYcdNArfdNhnt6nye3b6feOuudyqeIzgtW40/D1+PzQ4vW/2PFenN6ry+34+/2y0O/q8vq30/BXmNwkedJBvh10AAACt0lEQVRYw+2W6VcTMRTFH3cKFsVaRKQFhJYqYKmiRSuISl0QShFxAVzZCkhlc0ERRRE3QEXFfdc/1UmmLSWZOcxXz5n7Je+dm5v5nTaTDJElS5YsWRKVASbFlpnFunVIyk6UDaxPzNoA5PBio2OTM3dz3pa0FfKxdaUR/QKXu7CoeFuJkW8GsNTj8XjL4NvOAW0eTTs4YHliVoUGWLnTj6rArt2oqNYFlPw9Cor2eoOo2afvmwL08HF/6EAtA6xbsbJRc1Cr6lHIAQ/h8BF1aMgLhY/qAYr+MfiOs/5EuPEkGeVNAlITmiXACFq0KlrHAOuV1lOa1YbTOoCi366UndH6szhHRnmzgCXnOyTAtlAnr7qKLzDAi7iU9C7jigwo+lfRnWh7MnvJKG8WkPrQLwLGBgZZUYAhBtjjL0t515AnAUr+cHTVy2CQNw0YQVwFLHVous4BR/jWG8UYAxzHRCoWR0QCFP0bGF71KIO8acBO3Ew7Zm5xwNuTd1TH7SYGmJG2aAnuSoCin4UpXgf5guNGedOA9zAt/cV030b0ADMcsB59Ke8hBiRA0a90+nj9SD21ZlVAg7xpwMc6e5C6UU1DKOCAc+GOlPeE/cQCoOTPojbZd6qABnmzgP1P5bc4Rs8mn9NUF3FA8uJF0vOq+0EElHwX5pP9lApokDcLuKBzDsaIJkoXo80JwHjo5ZxmvcLrJRlQ9MecuW+0/i3bgwZ5k4Ddis5NogLO4x1bmwNSOZbj6rA0qjhbUtPSbhLRf49Wfsd9aCxki+jn1wRsVQ+VQBBVLLJyzDjaNcCPUSxTErChKQzbp4nPsKcds/n4oiVGJL9yQYE98DUIxzcOqJtfE5B/zQy6hK8ZFY4DUjF6U4BE099tP+zemR5KB0yoTsfP+enz//r9h/46Fo3ylixZsmTp/9E/AMycgISzHU8AAAAASUVORK5CYII=".to_owned())].into();
-        let rich = crate::body::to_rich("HTML", html, &images);
+        let prepared = crate::prepare::prepare("HTML", html, &images).expect("demo html");
         bodies.insert(
             first.id.clone(),
-            Ok(crate::sync::Body {
-                text: crate::body::to_text("HTML", html),
-                html: rich,
-            }),
+            Ok(crate::sync::Body::html(
+                crate::body::to_text("HTML", html),
+                prepared,
+                true,
+            )),
         );
     }
     for message in messages.iter().skip(1) {
