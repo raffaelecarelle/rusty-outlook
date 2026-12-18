@@ -8,7 +8,10 @@ mod event_form;
 mod organize;
 mod people_pane;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use app_base::theme;
 use chrono::{Local, TimeZone};
@@ -23,6 +26,10 @@ use graph::{MailAttachment, NewAttachment, NewMail, Thread, ThreadKind};
 use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::layout::Layout;
+use crate::layout::canvas::{copy_text, mail_canvas, width_probe};
+use crate::layout::engine::{LayoutEngine, Priority};
+use crate::renders::{Renders, Show};
 use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
 };
@@ -204,6 +211,17 @@ pub struct MailView {
     limit: usize,
     /// How many lines of the open message's body show; "Show more" adds a page.
     body_lines: usize,
+    /// Lays out HTML mail in the managed browser; `None` without a session, and then the
+    /// simplified renderer shows every mail.
+    engine: Option<LayoutEngine>,
+    renders: Renders,
+    /// The width of the reading pane, written while it is painted.
+    pane_width: Rc<Cell<f32>>,
+    /// The last width seen and when it first showed, so a resize settles before a new layout.
+    width_seen: (u32, Instant),
+    /// What the pane drew last (see `show_kind`), to redraw when it changes.
+    drawn_kind: u8,
+    pumping: bool,
 }
 
 impl MailView {
@@ -294,9 +312,23 @@ impl MailView {
             compose: None,
             limit: LIST_LIMIT,
             body_lines: BODY_LINES,
+            engine: None,
+            renders: Renders::default(),
+            pane_width: Rc::new(Cell::new(0.)),
+            width_seen: (0, Instant::now()),
+            drawn_kind: 0,
+            pumping: false,
         };
+        view.engine = view.new_engine();
         view.load();
         view
+    }
+
+    /// The layout engine, when there is a browser for it: a real session, or the address in
+    /// `RUSTY_OUTLOOK_LAYOUT_ENDPOINT` (also in the demo).
+    fn new_engine(&self) -> Option<LayoutEngine> {
+        (self.wanted.is_some() || std::env::var_os("RUSTY_OUTLOOK_LAYOUT_ENDPOINT").is_some())
+            .then(|| LayoutEngine::start(crate::layout::engine::endpoint()))
     }
 
     /// Where the sync thread leaves the events asked for with `Request::Events`.
@@ -404,6 +436,7 @@ impl MailView {
                 self.store = store;
                 self.wanted = Some(wanted);
                 self.pending = None;
+                self.engine = self.new_engine();
                 self.load();
             }
             cx.notify();
@@ -487,6 +520,8 @@ impl MailView {
             cx.notify();
         }
         self.seen_bodies = bodies;
+        // Settles a resize, and picks up a mail that finished loading.
+        self.pump(cx);
     }
 
     /// The text of a message to quote: its body when loaded, else the preview.
@@ -1078,9 +1113,13 @@ impl MailView {
             let known = self
                 .bodies
                 .lock()
-                .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(_))));
+                .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(body)) if body.complete));
             if !known {
                 let _ = wanted.send(Request::Body(id.clone()));
+            }
+            let near = self.to_prepare(&id);
+            if !near.is_empty() {
+                let _ = wanted.send(Request::Prepare(near));
             }
         }
         // As Outlook does: opening a message reads it.
@@ -1088,7 +1127,151 @@ impl MailView {
         self.load_categories(&id);
         self.selected = Some(id);
         self.body_lines = BODY_LINES;
+        self.pump(cx);
         cx.notify();
+    }
+
+    /// The mails to get ready in the background when `id` opens: three above and three below
+    /// it in the list, and the first ten unread, when not already loaded.
+    fn to_prepare(&self, id: &str) -> Vec<String> {
+        let at = self.messages.iter().position(|message| message.id == id);
+        let around = at.into_iter().flat_map(|at| {
+            let from = at.saturating_sub(3);
+            self.messages[from..(at + 4).min(self.messages.len())].iter()
+        });
+        let unread = self
+            .messages
+            .iter()
+            .filter(|message| !message.is_read)
+            .take(10);
+        let loaded = |id: &str| {
+            self.bodies
+                .lock()
+                .is_ok_and(|bodies| matches!(bodies.get(id), Some(Ok(_))))
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for message in around.chain(unread) {
+            if message.id != id && !ids.contains(&message.id) && !loaded(&message.id) {
+                ids.push(message.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// The prepared document and completeness of the body of `id`, when it has one.
+    fn prepared(&self, id: &str) -> Option<(String, bool)> {
+        let bodies = self.bodies.lock().ok()?;
+        let Some(Ok(body)) = bodies.get(id) else {
+            return None;
+        };
+        Some((body.prepared.clone()?, body.complete))
+    }
+
+    fn ask_layout(
+        &mut self,
+        id: &str,
+        prepared: String,
+        complete: bool,
+        width: u32,
+        priority: Priority,
+    ) {
+        let answer = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.layout(id, prepared, width, priority));
+        self.renders
+            .start(id, width, complete, Instant::now(), answer);
+    }
+
+    /// One step of the layout work: ask for the layouts the open mail (and its neighbours)
+    /// need, take the answers. True while there is more to wait for.
+    fn step(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let mut changed = self.renders.poll(now);
+        let width = self.pane_width.get().floor() as u32;
+        if width != self.width_seen.0 {
+            self.width_seen = (width, now);
+        }
+        let settled = now.saturating_duration_since(self.width_seen.1) >= Duration::from_millis(60);
+        let mut more = false;
+        if let Some(id) = self.selected.clone() {
+            match self.prepared(&id) {
+                Some((prepared, complete)) => {
+                    if width == 0 {
+                        more = true;
+                    } else if self.renders.needs(&id, width, complete) {
+                        // A new mail is laid out at once; a resize waits until it settles.
+                        if settled || self.renders.show(&id, now).is_none() {
+                            self.ask_layout(&id, prepared, complete, width, Priority::Now);
+                            changed = true;
+                        }
+                        more = true;
+                    }
+                }
+                None => more = self.wanted.is_some(),
+            }
+            if width > 0 {
+                let at = self.messages.iter().position(|message| message.id == id);
+                let neighbours = at.into_iter().flat_map(|at| {
+                    [at.checked_sub(1), Some(at + 1)]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| self.messages.get(n))
+                        .map(|message| message.id.clone())
+                        .collect::<Vec<_>>()
+                });
+                for near in neighbours.collect::<Vec<_>>() {
+                    if let Some((prepared, complete)) = self.prepared(&near)
+                        && self.renders.needs(&near, width, complete)
+                        && self.renders.show(&near, now).is_none()
+                    {
+                        self.ask_layout(&near, prepared, complete, width, Priority::Near);
+                    }
+                }
+            }
+            let kind = self.show_kind(&id, now);
+            if kind != self.drawn_kind {
+                self.drawn_kind = kind;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        more || self.renders.busy()
+    }
+
+    /// What the pane would draw for `id` right now, as a number that changes with the picture.
+    fn show_kind(&self, id: &str, now: Instant) -> u8 {
+        match self.renders.show(id, now) {
+            Show::Layout(layout) => 10 + (Arc::as_ptr(&layout) as usize % 200) as u8,
+            Show::Fallback => 1,
+            Show::Placeholder => 2,
+            Show::Quiet => 3,
+            Show::None => 0,
+        }
+    }
+
+    /// Runs `step` every 25 ms until nothing is left to wait for (at most 30 s: the tick starts
+    /// it again).
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.pumping {
+            return;
+        }
+        self.pumping = true;
+        cx.spawn(async move |this, cx| {
+            for _ in 0..1200 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                match this.update(cx, |this, cx| this.step(cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+            this.update(cx, |this, _| this.pumping = false).ok();
+        })
+        .detach();
     }
 
     fn title_bar(&self) -> impl IntoElement {
@@ -1643,6 +1826,17 @@ impl MailView {
             .ok()
             .and_then(|bodies| bodies.get(&message.id).cloned());
         let (text, muted) = match loaded {
+            Some(Ok(body)) if body.prepared.is_some() => {
+                match self.renders.show(&message.id, Instant::now()) {
+                    Show::Layout(layout) => return self.canvas_body(&layout, cx),
+                    Show::Placeholder => return self.waiting_body("Loading…"),
+                    Show::Quiet | Show::None => return self.waiting_body(""),
+                    Show::Fallback => match body.html {
+                        Some(html) => return Self::rich_body(&message.id, html),
+                        None => (body.text, false),
+                    },
+                }
+            }
             Some(Ok(body)) => match body.html {
                 Some(html) => return Self::rich_body(&message.id, html),
                 None => (body.text, false),
@@ -1689,8 +1883,61 @@ impl MailView {
             .into_any_element()
     }
 
+    /// An HTML mail drawn from the layout the browser computed.
+    fn canvas_body(&self, layout: &Arc<Layout>, cx: &mut Context<Self>) -> AnyElement {
+        let width = self.pane_width.clone();
+        let copied = layout.clone();
+        v_flex()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .pb(px(12.))
+            .child(width_probe(move |w| width.set(w)))
+            .child(
+                h_flex().justify_end().child(
+                    div()
+                        .id("copy-text")
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|button| button.bg(theme::row_hover()))
+                        .on_click(cx.listener(move |_, _, _, cx| copy_text(&copied, cx)))
+                        .child("Copy text"),
+                ),
+            )
+            .child(mail_canvas(layout.clone()))
+            .when(layout.truncated, |body| {
+                body.child(
+                    div()
+                        .py(px(8.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child("This message is very long: only the first part is shown."),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The reading pane while the layout is on its way: it also measures the pane.
+    fn waiting_body(&self, text: &str) -> AnyElement {
+        let width = self.pane_width.clone();
+        v_flex()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .text_color(theme::text_muted())
+            .child(width_probe(move |w| width.set(w)))
+            .child(text.to_owned())
+            .into_any_element()
+    }
+
     /// HTML mail with its formatting. The text was cleaned in `body::to_rich`: no images, no
     /// styles; links only to web and mail addresses, opened in the default browser or mail app.
+    /// This is the simplified layout, used when the browser cannot lay the mail out.
     fn rich_body(id: &str, html: String) -> AnyElement {
         v_flex()
             .id("body")
@@ -1698,6 +1945,13 @@ impl MailView {
             .min_h_0()
             .overflow_y_scrollbar()
             .pb(px(12.))
+            .child(
+                div()
+                    .py(px(4.))
+                    .text_size(px(11.))
+                    .text_color(theme::text_muted())
+                    .child("Simplified layout"),
+            )
             .child(
                 TextView::html(SharedString::from(format!("body-{id}")), html)
                     .selectable(true)

@@ -82,7 +82,47 @@ pub fn fill(store: &Store, bodies: &Bodies) {
             )),
         );
     }
-    for message in messages.iter().skip(1) {
+    // The third message is a synthetic security notice in the style of shop-software mail:
+    // a grey page, a white card with rounded corners, a coloured badge, a button and a footer.
+    if let Some(card) = messages.get(2) {
+        let html = "<html><body style=\"margin:0;padding:24px 0;background:#f2f4f7;\
+            font-family:Arial,Helvetica,sans-serif;color:#2b3137\">\
+            <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\">\
+            <table width=\"600\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff;\
+            border:1px solid #d9dee4;border-radius:8px\"><tr><td style=\"padding:32px 40px\">\
+            <div style=\"font-size:12px;letter-spacing:1px;color:#6b7684\">DEMO SHOP SOFTWARE</div>\
+            <h1 style=\"font-size:26px;margin:12px 0 8px 0\">Security Update</h1>\
+            <span style=\"display:inline-block;background:#d8362b;color:#ffffff;font-size:12px;\
+            padding:3px 10px;border-radius:10px\">Critical</span>\
+            <p style=\"font-size:15px;line-height:22px;margin:20px 0\">A new version fixes a \
+            problem found in the demo shop. Install it as soon as you can, then check the \
+            <b>settings page</b> for anything left to do.</p>\
+            <table cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;background:#f7f9fb;\
+            border-left:4px solid #1f7ae0\"><tr><td style=\"padding:12px 16px;font-size:14px\">\
+            Affected versions: 1.0 to 1.4. Fixed in 1.5.</td></tr></table>\
+            <p style=\"margin:28px 0\"><a href=\"https://example.com/update\" style=\"display:inline-block;\
+            background:#1f7ae0;color:#ffffff;text-decoration:none;font-weight:bold;\
+            padding:12px 28px;border-radius:6px\">Read the update notes</a></p>\
+            <hr style=\"border:0;border-top:1px solid #d9dee4\">\
+            <p style=\"font-size:12px;color:#8a94a1\">You get this mail because the shop \
+            address is registered. <a href=\"https://example.com/stop\">Unsubscribe</a></p>\
+            </td></tr></table></td></tr></table></body></html>";
+        let prepared =
+            crate::prepare::prepare("HTML", html, &Default::default()).expect("demo html");
+        bodies.insert(
+            card.id.clone(),
+            Ok(crate::sync::Body::html(
+                crate::body::to_text("HTML", html),
+                prepared,
+                true,
+            )),
+        );
+    }
+    for message in messages
+        .iter()
+        .skip(1)
+        .filter(|message| Some(&message.id) != messages.get(2).map(|card| &card.id))
+    {
         bodies.insert(
             message.id.clone(),
             Ok(crate::sync::Body::from(format!(

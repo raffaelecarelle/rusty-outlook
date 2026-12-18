@@ -84,12 +84,32 @@ fn shapes(item: &Item) -> (Option<QuadSpec>, Vec<Strip>) {
     (quad, strips)
 }
 
-/// La famiglia da usare: quella chiesta se è installata (senza badare alle maiuscole), altrimenti
-/// il carattere di sistema.
+/// I font del web che Linux non ha, con il gemello di stesse misure che di solito c'è (è quello
+/// che sceglie anche il browser): le posizioni dei testi le ha calcolate lui.
+const TWINS: [(&str, &str); 7] = [
+    ("arial", "Liberation Sans"),
+    ("helvetica", "Liberation Sans"),
+    ("helvetica neue", "Liberation Sans"),
+    ("times new roman", "Liberation Serif"),
+    ("times", "Liberation Serif"),
+    ("courier new", "Liberation Mono"),
+    ("courier", "Liberation Mono"),
+];
+
+/// La famiglia da usare: quella chiesta se è installata (senza badare alle maiuscole), poi il
+/// suo gemello, altrimenti il carattere di sistema.
 fn resolve_family(requested: &str, installed: &[String]) -> String {
-    installed
+    let find = |wanted: &str| {
+        installed
+            .iter()
+            .find(|name| !wanted.is_empty() && name.eq_ignore_ascii_case(wanted))
+    };
+    let twin = TWINS
         .iter()
-        .find(|name| !requested.is_empty() && name.eq_ignore_ascii_case(requested))
+        .find(|(name, _)| name.eq_ignore_ascii_case(requested))
+        .map(|(_, twin)| *twin);
+    find(requested)
+        .or_else(|| twin.and_then(find))
         .cloned()
         .unwrap_or_else(|| FALLBACK_FAMILY.to_owned())
 }
@@ -151,6 +171,11 @@ pub fn mail_canvas(layout: Arc<Layout>) -> impl IntoElement {
     )
     .w_full()
     .h(px(height))
+}
+
+/// Mette il testo della mail negli appunti, una riga per ogni fila di testi.
+pub fn copy_text(layout: &Layout, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(layout.plain_text()));
 }
 
 /// Un elemento senza altezza che dice la larghezza dello spazio in cui sta, a ogni disegno.
@@ -337,7 +362,7 @@ mod tests {
         AvailableSpace, ImageFormat, ParentElement, TestAppContext, div, point, px, size,
     };
 
-    use super::{FALLBACK_FAMILY, mail_canvas, picture_format, resolve_family, shapes};
+    use super::{FALLBACK_FAMILY, copy_text, mail_canvas, picture_format, resolve_family, shapes};
     use crate::layout::{Color, Font, Item, Layout, Rect, Side};
 
     const BLUE: Color = Color {
@@ -410,6 +435,19 @@ mod tests {
     }
 
     #[test]
+    fn web_fonts_use_their_metric_twins_when_installed() {
+        let installed = vec!["Liberation Sans".to_owned(), "Liberation Serif".to_owned()];
+        assert_eq!(resolve_family("Arial", &installed), "Liberation Sans");
+        assert_eq!(resolve_family("helvetica", &installed), "Liberation Sans");
+        assert_eq!(
+            resolve_family("Times New Roman", &installed),
+            "Liberation Serif"
+        );
+        // Without the twin, the system font.
+        assert_eq!(resolve_family("Arial", &[]), FALLBACK_FAMILY);
+    }
+
+    #[test]
     fn a_data_url_is_decoded_by_its_type() {
         assert!(matches!(
             picture_format("data:image/png;base64,QQ=="),
@@ -469,5 +507,30 @@ mod tests {
         cx.draw(point(px(0.), px(0.)), space, |_, _| {
             div().child(mail_canvas(Arc::new(empty)))
         });
+    }
+
+    #[gpui_kit::test]
+    fn copy_text_puts_plain_text_on_the_clipboard(cx: &mut TestAppContext) {
+        let line = |y: f32, s: &str| Item::Text {
+            rect: rect(0., y, 40., 20.),
+            text: s.to_owned(),
+            font: Font::default(),
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        };
+        let layout = Layout {
+            width: 620.,
+            height: 100.,
+            truncated: false,
+            items: vec![line(0., "uno"), line(40., "due")],
+        };
+        cx.update(|cx| copy_text(&layout, cx));
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("uno\ndue")
+        );
     }
 }
