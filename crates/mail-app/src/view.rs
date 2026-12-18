@@ -8,7 +8,7 @@ mod event_form;
 mod organize;
 mod people_pane;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use app_base::theme;
 use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Scrollbar;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextView;
@@ -229,6 +230,22 @@ pub struct MailView {
     body_focus: FocusHandle,
     /// The mails marked with Ctrl+click or Shift+click for an action on all of them.
     marks: Marks,
+    /// The message list builds only the rows on screen: this keeps their measured heights and
+    /// the scroll position, and `list_rows` says what each index stands for.
+    list_state: ListState,
+    list_rows: Rc<RefCell<Vec<ListRow>>>,
+    list_keys: RefCell<Vec<String>>,
+}
+
+/// One line of the message list.
+#[derive(Clone)]
+enum ListRow {
+    /// The age group above its mails ("Today", "This week", …).
+    Header(&'static str),
+    /// A mail: its place in `MailView::messages`.
+    Message(usize),
+    /// The button that asks for more.
+    More,
 }
 
 impl MailView {
@@ -328,6 +345,9 @@ impl MailView {
             selection: SharedSelection::default(),
             body_focus: cx.focus_handle(),
             marks: Marks::default(),
+            list_state: ListState::new(0, ListAlignment::Top, px(300.)),
+            list_rows: Rc::default(),
+            list_keys: RefCell::default(),
         };
         view.engine = view.new_engine();
         view.load();
@@ -1739,7 +1759,9 @@ impl MailView {
         let marked = self.marks.contains(&message.id);
         let unread = !message.is_read;
         let sender = sender_name(message);
+        let tag = format!("message-{}", message.id);
         h_flex()
+            .debug_selector(move || tag.clone())
             .id(ElementId::Name(format!("message-{}", message.id).into()))
             .relative()
             .flex_none()
@@ -1852,52 +1874,8 @@ impl MailView {
             .find(|folder| Some(&folder.id) == self.folder.as_ref())
             .map(|folder| folder.name.clone())
             .unwrap_or_default();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut last_group = "";
-        for message in self
-            .messages
-            .iter()
-            .filter(|message| !self.unread_only || !message.is_read)
-        {
-            let group = age_group(message.received_at);
-            if group != last_group {
-                last_group = group;
-                rows.push(
-                    div()
-                        .flex_none()
-                        .px(px(18.))
-                        .pt(px(10.))
-                        .pb(px(4.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(group)
-                        .into_any_element(),
-                );
-            }
-            rows.push(self.message_row(message, cx).into_any_element());
-        }
-        if self.messages.len() >= self.limit {
-            rows.push(
-                div()
-                    .id("show-more")
-                    .flex_none()
-                    .mx(px(6.))
-                    .my(px(8.))
-                    .h(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .text_color(blue())
-                    .hover(|row| row.bg(theme::row_hover()))
-                    .on_click(cx.listener(|this, _, _, cx| this.show_more(cx)))
-                    .child("Show more messages")
-                    .into_any_element(),
-            );
-        }
+        self.sync_list();
+        let rows = self.list_rows.clone();
         v_flex()
             .w(px(LIST_WIDTH))
             .flex_none()
@@ -1927,13 +1905,115 @@ impl MailView {
                     .child(self.pill("pill-unread", "Unread", true, cx)),
             )
             .child(
-                v_flex()
+                div()
                     .id("message-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .children(rows),
+                    .child(
+                        list(
+                            self.list_state.clone(),
+                            cx.processor(move |this, index: usize, _, cx| {
+                                let row = rows.borrow().get(index).cloned();
+                                match row {
+                                    Some(ListRow::Header(group)) => this.group_header(group),
+                                    Some(ListRow::Message(at)) => match this.messages.get(at) {
+                                        Some(message) => {
+                                            let message = message.clone();
+                                            this.message_row(&message, cx).into_any_element()
+                                        }
+                                        None => div().into_any_element(),
+                                    },
+                                    Some(ListRow::More) => this.show_more_button(cx),
+                                    None => div().into_any_element(),
+                                }
+                            }),
+                        )
+                        .size_full(),
+                    )
+                    .child(Scrollbar::vertical(&self.list_state)),
             )
+    }
+
+    /// What the list shows, line by line: the mails that pass the filter under their age group,
+    /// then the button for more when the limit was reached.
+    fn build_rows(&self) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        let mut last_group = "";
+        for (at, message) in self.messages.iter().enumerate() {
+            if self.unread_only && message.is_read {
+                continue;
+            }
+            let group = age_group(message.received_at);
+            if group != last_group {
+                last_group = group;
+                rows.push(ListRow::Header(group));
+            }
+            rows.push(ListRow::Message(at));
+        }
+        if self.messages.len() >= self.limit {
+            rows.push(ListRow::More);
+        }
+        rows
+    }
+
+    /// Brings the list in step with `build_rows`. The list forgets its scroll position when
+    /// told the rows changed, so that happens only when the lines themselves differ (another
+    /// folder, a search, a mail gone); reading or marking a mail changes none of them. When
+    /// the line at the top is still the same, the list stays there.
+    fn sync_list(&self) {
+        let rows = self.build_rows();
+        let keys: Vec<String> = rows
+            .iter()
+            .map(|row| match row {
+                ListRow::Header(group) => format!("group:{group}"),
+                ListRow::Message(at) => format!("mail:{}", self.messages[*at].id),
+                ListRow::More => "more".into(),
+            })
+            .collect();
+        *self.list_rows.borrow_mut() = rows;
+        let mut known = self.list_keys.borrow_mut();
+        if *known != keys {
+            let top = self.list_state.logical_scroll_top();
+            self.list_state.reset(keys.len());
+            if known.get(top.item_ix).is_some() && known.get(top.item_ix) == keys.get(top.item_ix) {
+                self.list_state.scroll_to(top);
+            }
+            *known = keys;
+        }
+    }
+
+    fn group_header(&self, group: &'static str) -> AnyElement {
+        div()
+            .flex_none()
+            .px(px(18.))
+            .pt(px(10.))
+            .pb(px(4.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted())
+            .child(group)
+            .into_any_element()
+    }
+
+    fn show_more_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("show-more")
+            .flex_none()
+            .mx(px(6.))
+            .my(px(8.))
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(blue())
+            .hover(|row| row.bg(theme::row_hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.show_more(cx)))
+            .child("Show more messages")
+            .into_any_element()
     }
 
     /// The body as lines, scrollable; the preview until the body arrives.
@@ -2580,7 +2660,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{TestAppContext, px};
     use store::{MailFolderRecord, Store};
 
     use super::{MailView, folder_tree};
@@ -2660,6 +2740,93 @@ mod tests {
         let mut ids: Vec<&str> = tree.iter().map(|(_, folder)| folder.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    /// A view of the demo mailbox plus `extra` more mails in the Inbox (`m-100`, `m-101`, …).
+    fn crowded(
+        extra: usize,
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::Entity<MailView>, &mut gpui_kit::VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let more: Vec<store::MailMessageRecord> = (100..100 + extra)
+            .map(|i| store::MailMessageRecord {
+                id: format!("m-{i}"),
+                folder_id: "inbox".into(),
+                subject: format!("Subject number {i}"),
+                preview: "preview text".into(),
+                from_name: Some("Someone Else".into()),
+                from_address: Some("x@example.test".into()),
+                to_addresses: "you@example.test".into(),
+                received_at: 1_797_000_000 - i as i64 * 600,
+                is_read: true,
+                has_attachments: false,
+                is_flagged: false,
+                is_draft: false,
+                importance: None,
+                conversation_id: None,
+            })
+            .collect();
+        store.apply_mail_changes(&more, &[]).unwrap();
+        cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        })
+    }
+
+    fn draw(cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_list_builds_only_the_rows_on_screen(cx: &mut TestAppContext) {
+        let (_view, cx) = crowded(150, cx);
+        draw(cx);
+        assert!(
+            cx.debug_bounds("message-demo-0").is_some(),
+            "first row shows"
+        );
+        assert!(
+            cx.debug_bounds("message-m-200").is_none(),
+            "a row far below the screen is not built"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_click_keeps_the_scroll_position_of_the_list(cx: &mut TestAppContext) {
+        let (view, cx) = crowded(150, cx);
+        draw(cx);
+        let state = view.read_with(cx, |view, _| view.list_state.clone());
+        state.scroll_by(px(3000.));
+        draw(cx);
+        let before = state.logical_scroll_top().item_ix;
+        assert!(before > 10, "scrolled down, at row {before}");
+        // Opening a mail reads it: the rows keep their places, the list stays where it is.
+        view.update(cx, |view, cx| {
+            view.click_message("m-130".into(), false, false, cx)
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top().item_ix, before);
+        // A mark does not move it either.
+        view.update(cx, |view, cx| {
+            view.click_message("m-140".into(), true, false, cx)
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top().item_ix, before);
     }
 
     #[gpui_kit::test]
