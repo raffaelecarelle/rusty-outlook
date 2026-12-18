@@ -259,6 +259,40 @@ pub(crate) fn folders_url() -> String {
     format!("{API}/me/mailfolders?$top=100")
 }
 
+pub(crate) fn child_folders_url(folder: &str) -> String {
+    format!(
+        "{API}/me/mailfolders/{}/childfolders?$top=100",
+        encode(folder)
+    )
+}
+
+/// The most folders one mailbox is read for: a guard against a server that never stops.
+const MAX_FOLDERS: usize = 1000;
+
+/// `top` and, under each folder that says it has children, what `children` gives for its id,
+/// parents first, depth first. A folder seen twice is kept once, so a server that repeats one
+/// cannot loop the walk.
+async fn with_children<F, Fut>(top: Vec<MailFolder>, mut children: F) -> Result<Vec<MailFolder>>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<MailFolder>>>,
+{
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<MailFolder> = top.into_iter().rev().collect();
+    while let Some(folder) = stack.pop() {
+        if all.len() >= MAX_FOLDERS || !seen.insert(folder.id.clone()) {
+            continue;
+        }
+        let (id, count) = (folder.id.clone(), folder.child_folder_count);
+        all.push(folder);
+        if count > 0 {
+            stack.extend(children(id).await?.into_iter().rev());
+        }
+    }
+    Ok(all)
+}
+
 pub(crate) fn messages_url(folder: &str, top: usize) -> String {
     format!(
         "{API}/me/mailfolders/{}/messages?$select={LIST_FIELDS}&$orderby=ReceivedDateTime%20desc&$top={}",
@@ -458,8 +492,18 @@ impl OutlookMail {
             .ok_or_else(|| Error::Decode("no Id for the inbox".into()))
     }
 
+    /// Every folder of the mailbox, the subfolders too (the server lists only the top ones
+    /// at `/me/mailfolders`): parents first, each followed by what is under it.
     pub async fn folders(&self) -> Result<Vec<MailFolder>> {
-        let mut page: MailPage<MailFolder> = self.get_page(&folders_url(), None).await?;
+        let top = self.folder_pages(&folders_url()).await?;
+        with_children(top, |id| async move {
+            self.folder_pages(&child_folders_url(&id)).await
+        })
+        .await
+    }
+
+    async fn folder_pages(&self, url: &str) -> Result<Vec<MailFolder>> {
+        let mut page: MailPage<MailFolder> = self.get_page(url, None).await?;
         let mut items = std::mem::take(&mut page.items);
         while let Some(link) = page.next_link.take() {
             page = self.get_page(&link, None).await?;
@@ -800,6 +844,49 @@ mod tests {
         assert_eq!(message_url("a b"), format!("{API}/me/messages/a%20b"));
         assert_eq!(move_url("a b"), format!("{API}/me/messages/a%20b/move"));
         ensure_outlook_url(&folders_url()).unwrap();
+    }
+
+    fn folder(id: &str, children: u32) -> MailFolder {
+        serde_json::from_value(serde_json::json!({
+            "Id": id, "DisplayName": id, "ChildFolderCount": children
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn child_folders_have_their_own_url() {
+        assert_eq!(
+            child_folders_url("A b"),
+            format!("{API}/me/mailfolders/A%20b/childfolders?$top=100")
+        );
+        ensure_outlook_url(&child_folders_url("x")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_folder_tree_comes_out_parents_first_and_only_children_are_asked_for() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let children = |id: String| {
+            asked.borrow_mut().push(id.clone());
+            let answer = match id.as_str() {
+                "A" => vec![folder("A1", 0), folder("A2", 1)],
+                "A2" => vec![folder("A2a", 0)],
+                _ => vec![],
+            };
+            std::future::ready(Ok(answer))
+        };
+        let top = vec![folder("A", 2), folder("B", 0)];
+        let all = with_children(top, children).await.unwrap();
+        let ids: Vec<&str> = all.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["A", "A1", "A2", "A2a", "B"]);
+        // B has no children: the server is not asked.
+        assert_eq!(asked.into_inner(), ["A", "A2"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_repeats_a_folder_does_not_loop_the_walk() {
+        let children = |_: String| std::future::ready(Ok(vec![folder("A", 1)]));
+        let all = with_children(vec![folder("A", 1)], children).await.unwrap();
+        assert_eq!(all.len(), 1);
     }
 
     #[test]

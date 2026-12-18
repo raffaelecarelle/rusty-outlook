@@ -177,6 +177,10 @@ const MIGRATIONS: &[Migration] = &[
         script: include_str!("migrations/0042_mail_rendered.sql"),
         after: None,
     },
+    Migration {
+        script: include_str!("migrations/0043_mail_rendered_margin.sql"),
+        after: None,
+    },
 ];
 
 /// Adds a flag column to `mail_messages` unless it exists: a schema rewound to an older version

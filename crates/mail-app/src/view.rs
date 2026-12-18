@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::layout::Layout;
 use crate::layout::canvas::{SharedSelection, copy_text, mail_canvas, width_probe};
 use crate::layout::engine::{LayoutEngine, Priority};
+use crate::marks::Marks;
 use crate::renders::{Renders, Show};
 use crate::sync::{
     Attachments, Bodies, Calendar, Found, Opened, OpenedDraft, Outbox, Request, Status, Target,
@@ -226,6 +227,8 @@ pub struct MailView {
     /// Ctrl+A reach it.
     selection: SharedSelection,
     body_focus: FocusHandle,
+    /// The mails marked with Ctrl+click or Shift+click for an action on all of them.
+    marks: Marks,
 }
 
 impl MailView {
@@ -324,6 +327,7 @@ impl MailView {
             pumping: false,
             selection: SharedSelection::default(),
             body_focus: cx.focus_handle(),
+            marks: Marks::default(),
         };
         view.engine = view.new_engine();
         view.load();
@@ -425,6 +429,39 @@ impl MailView {
         {
             self.selected = None;
         }
+        let shown = self.shown_ids();
+        self.marks.prune(&shown);
+    }
+
+    /// The ids of the mails the list shows, in the order it shows them.
+    fn shown_ids(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|message| !self.unread_only || !message.is_read)
+            .map(|message| message.id.clone())
+            .collect()
+    }
+
+    /// The mails an action works on: the marked ones, else the open one.
+    fn targets(&self) -> Vec<String> {
+        self.marks
+            .targets(&self.shown_ids(), self.selected.as_deref())
+    }
+
+    /// A click on a row. Plain: open it. Ctrl: add it to (or take it off) the marked ones.
+    /// Shift: mark everything from the last plain or Ctrl click to this one.
+    fn click_message(&mut self, id: String, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        let shown = self.shown_ids();
+        if shift {
+            self.marks.shift(&shown, self.selected.as_deref(), &id);
+        } else if ctrl {
+            self.marks.ctrl(&shown, self.selected.as_deref(), &id);
+        } else {
+            self.marks.plain(&id);
+            self.select_message(id, cx);
+            return;
+        }
+        cx.notify();
     }
 
     /// Called twice a second: a new body redraws at once, the cache is read again when `full`.
@@ -544,7 +581,8 @@ impl MailView {
     }
 
     fn open_compose(&mut self, kind: ComposeKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
+        // Reply and Forward work on one mail; with several marked there is no single source.
+        if self.compose.is_some() || (self.marks.len() > 1 && !matches!(kind, ComposeKind::Blank)) {
             return;
         }
         let source = self
@@ -1067,6 +1105,7 @@ impl MailView {
         self.folder = Some(id);
         self.folder_delete = DeleteState::Idle;
         self.selected = None;
+        self.marks.clear();
         self.limit = LIST_LIMIT;
         self.hits = None;
         self.searching = false;
@@ -1076,21 +1115,61 @@ impl MailView {
 
     /// Updates the cache now and tells the server; a failure undoes the cache.
     fn set_read(&mut self, id: String, read: bool, cx: &mut Context<Self>) {
-        if self.store.set_mail_read(&id, read).unwrap_or(false) {
-            if let Some(wanted) = &self.wanted {
-                let _ = wanted.send(Request::Read(id, read));
+        self.set_read_many(vec![id], read, cx);
+    }
+
+    fn set_read_many(&mut self, ids: Vec<String>, read: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            if self.store.set_mail_read(&id, read).unwrap_or(false) {
+                if let Some(wanted) = &self.wanted {
+                    let _ = wanted.send(Request::Read(id, read));
+                }
+                changed = true;
             }
+        }
+        if changed {
             self.load();
             cx.notify();
         }
     }
 
+    /// The read button: if any target is unread, all become read; else all become unread.
+    fn toggle_read_targets(&mut self, cx: &mut Context<Self>) {
+        let ids = self.targets();
+        let any_unread = self
+            .messages
+            .iter()
+            .any(|message| ids.contains(&message.id) && !message.is_read);
+        self.set_read_many(ids, any_unread, cx);
+    }
+
+    /// The flag button: if any target is not flagged, all get flagged; else all lose the flag.
+    fn toggle_flag_targets(&mut self, cx: &mut Context<Self>) {
+        let ids = self.targets();
+        let any_plain = self
+            .messages
+            .iter()
+            .any(|message| ids.contains(&message.id) && !message.is_flagged);
+        self.set_flag_many(ids, any_plain, cx);
+    }
+
     /// Flags or unflags a message: the cache now, the server next; a failure undoes the cache.
     fn set_flag(&mut self, id: String, flagged: bool, cx: &mut Context<Self>) {
-        if self.store.set_mail_flag(&id, flagged).unwrap_or(false) {
-            if let Some(wanted) = &self.wanted {
-                let _ = wanted.send(Request::Flag(id, flagged));
+        self.set_flag_many(vec![id], flagged, cx);
+    }
+
+    fn set_flag_many(&mut self, ids: Vec<String>, flagged: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            if self.store.set_mail_flag(&id, flagged).unwrap_or(false) {
+                if let Some(wanted) = &self.wanted {
+                    let _ = wanted.send(Request::Flag(id, flagged));
+                }
+                changed = true;
             }
+        }
+        if changed {
             self.load();
             cx.notify();
         }
@@ -1099,19 +1178,25 @@ impl MailView {
     /// Delete and Archive: a move on the server, then the cache drops the message. In demo
     /// mode there is no server, so the cache drops it at once.
     fn move_selected(&mut self, target: Target, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
+        let ids = self.targets();
+        if ids.is_empty() {
             return;
-        };
+        }
         match &self.wanted {
             Some(wanted) => {
-                let _ = wanted.send(Request::Move(id, target));
+                for id in ids {
+                    let _ = wanted.send(Request::Move(id, target));
+                }
             }
             None => {
-                let _ = self.store.remove_mail(&id);
+                for id in &ids {
+                    let _ = self.store.remove_mail(id);
+                }
                 self.load();
-                cx.notify();
             }
         }
+        self.marks.clear();
+        cx.notify();
     }
 
     fn select_message(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1423,11 +1508,21 @@ impl MailView {
                 .child(ic(icon, 16., theme::text_soft()))
                 .child(div().text_size(px(13.)).child(label))
         };
-        let selected = self
+        // The read and flag buttons act on every marked mail; their labels say what they would
+        // do to all of them.
+        let ids = self.targets();
+        let acted: Vec<&MailMessageRecord> = self
             .messages
             .iter()
-            .find(|message| Some(&message.id) == self.selected.as_ref())
-            .map(|message| (message.id.clone(), message.is_read, message.is_flagged));
+            .filter(|message| ids.contains(&message.id))
+            .collect();
+        let selected = (!acted.is_empty()).then(|| {
+            (
+                String::new(),
+                acted.iter().all(|message| message.is_read),
+                acted.iter().all(|message| message.is_flagged),
+            )
+        });
         let draft = self
             .messages
             .iter()
@@ -1442,21 +1537,10 @@ impl MailView {
             Some((_, _, true)) => "Unflag",
             _ => "Flag",
         };
-        let flag = command("cmd-flag", IconName::Flag, flag_label).on_click(cx.listener({
-            let selected = selected.clone();
-            move |this, _, _, cx| {
-                if let Some((id, _, flagged)) = &selected {
-                    this.set_flag(id.clone(), !flagged, cx);
-                }
-            }
-        }));
-        let toggle = command("cmd-read", read_icon, read_label).on_click(cx.listener(
-            move |this, _, _, cx| {
-                if let Some((id, read, _)) = &selected {
-                    this.set_read(id.clone(), !read, cx);
-                }
-            },
-        ));
+        let flag = command("cmd-flag", IconName::Flag, flag_label)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_flag_targets(cx)));
+        let toggle = command("cmd-read", read_icon, read_label)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_read_targets(cx)));
         h_flex()
             .flex_none()
             .h(px(44.))
@@ -1519,6 +1603,7 @@ impl MailView {
         &self,
         prefix: &str,
         folder: &MailFolderRecord,
+        depth: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = folder.id.clone();
@@ -1527,7 +1612,8 @@ impl MailView {
             .id(ElementId::Name(format!("{prefix}-{}", folder.id).into()))
             .relative()
             .h(px(32.))
-            .px(px(10.))
+            .pl(px(10. + 16. * depth as f32))
+            .pr(px(10.))
             .gap(px(10.))
             .items_center()
             .rounded(px(6.))
@@ -1582,21 +1668,21 @@ impl MailView {
                 .child(ic(IconName::ChevronDown, 14., theme::text_muted()))
                 .child(label)
         };
-        let favorites: Vec<_> = self
-            .folders
-            .iter()
+        let favorites: Vec<_> = folder_tree(&self.folders)
+            .into_iter()
+            .filter(|(depth, _)| *depth == 0)
+            .map(|(_, folder)| folder)
             .filter(|folder| {
                 matches!(
                     folder_icon(&folder.name),
                     IconName::Inbox | IconName::Send | IconName::File
                 )
             })
-            .map(|folder| self.folder_row("fav", folder, cx))
+            .map(|folder| self.folder_row("fav", folder, 0, cx))
             .collect();
-        let all: Vec<_> = self
-            .folders
-            .iter()
-            .map(|folder| self.folder_row("all", folder, cx))
+        let all: Vec<_> = folder_tree(&self.folders)
+            .into_iter()
+            .map(|(depth, folder)| self.folder_row("all", folder, depth, cx))
             .collect();
         v_flex()
             .id("folders")
@@ -1650,6 +1736,7 @@ impl MailView {
     fn message_row(&self, message: &MailMessageRecord, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = message.id.clone();
         let active = Some(&message.id) == self.selected.as_ref();
+        let marked = self.marks.contains(&message.id);
         let unread = !message.is_read;
         let sender = sender_name(message);
         h_flex()
@@ -1664,8 +1751,12 @@ impl MailView {
             .rounded(px(6.))
             .cursor_pointer()
             .when(active, |row| row.bg(theme::surface_raised()))
+            .when(marked, |row| row.bg(blue().opacity(0.22)))
             .hover(|row| row.bg(theme::row_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.select_message(id.clone(), cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                let keys = event.modifiers();
+                this.click_message(id.clone(), keys.control, keys.shift, cx)
+            }))
             .when(unread, |row| {
                 row.child(
                     div()
@@ -2097,6 +2188,22 @@ impl MailView {
             .iter()
             .find(|message| Some(&message.id) == self.selected.as_ref());
         let pane = v_flex().flex_1().min_w_0().h_full();
+        if self.marks.len() > 1 {
+            return pane
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_color(theme::text_muted())
+                .child(ic(IconName::Mail, 56., theme::text_faint()))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_soft())
+                        .child(format!("{} messages selected", self.marks.len())),
+                )
+                .child("Delete, Archive, Mark as read and Flag act on all of them");
+        }
         let Some(message) = message else {
             return pane
                 .items_center()
@@ -2376,6 +2483,45 @@ fn sender_name(message: &MailMessageRecord) -> String {
 }
 
 /// Well-known folders by their (English or Italian) display name.
+/// The folders as the tree shows them: each with its depth, a parent followed by what is under
+/// it, in the stored order among siblings. A folder whose parent is not in the list (the
+/// mailbox root, never listed) starts a branch. One caught in a cycle is shown at the end.
+fn folder_tree(folders: &[MailFolderRecord]) -> Vec<(usize, &MailFolderRecord)> {
+    fn walk<'a>(
+        folders: &'a [MailFolderRecord],
+        parent: Option<&str>,
+        depth: usize,
+        seen: &mut std::collections::HashSet<&'a str>,
+        out: &mut Vec<(usize, &'a MailFolderRecord)>,
+    ) {
+        for folder in folders.iter().filter(|folder| {
+            let top = folder
+                .parent_id
+                .as_deref()
+                .is_none_or(|id| !folders.iter().any(|other| other.id == id));
+            match parent {
+                None => top,
+                Some(parent) => folder.parent_id.as_deref() == Some(parent),
+            }
+        }) {
+            if seen.insert(&folder.id) {
+                out.push((depth, folder));
+                walk(folders, Some(&folder.id), depth + 1, seen, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    walk(folders, None, 0, &mut seen, &mut out);
+    out.extend(
+        folders
+            .iter()
+            .filter(|folder| !seen.contains(folder.id.as_str()))
+            .map(|folder| (0, folder)),
+    );
+    out
+}
+
 fn folder_icon(name: &str) -> IconName {
     let name = name.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -2435,9 +2581,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use gpui_kit::TestAppContext;
-    use store::Store;
+    use store::{MailFolderRecord, Store};
 
-    use super::MailView;
+    use super::{MailView, folder_tree};
 
     #[gpui_kit::test]
     fn typing_in_the_search_box_filters_the_open_folder(cx: &mut TestAppContext) {
@@ -2471,6 +2617,164 @@ mod tests {
         assert_eq!(shown(cx), 2);
         cx.simulate_input(" nothing like this");
         assert_eq!(shown(cx), 0);
+    }
+
+    fn record(id: &str, parent: Option<&str>) -> MailFolderRecord {
+        MailFolderRecord {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(str::to_owned),
+            unread: 0,
+            total: 0,
+        }
+    }
+
+    #[test]
+    fn subfolders_nest_under_their_parent_whatever_the_stored_order() {
+        // The sync puts the Inbox first, so its children are no longer next to it.
+        let folders = [
+            record("inbox", Some("root")),
+            record("sent", Some("root")),
+            record("a", Some("inbox")),
+            record("a1", Some("a")),
+            record("b", Some("inbox")),
+        ];
+        let tree: Vec<(usize, &str)> = folder_tree(&folders)
+            .into_iter()
+            .map(|(depth, folder)| (depth, folder.id.as_str()))
+            .collect();
+        assert_eq!(
+            tree,
+            [(0, "inbox"), (1, "a"), (2, "a1"), (1, "b"), (0, "sent")]
+        );
+    }
+
+    #[test]
+    fn a_folder_cycle_does_not_loop_and_no_folder_is_lost() {
+        let folders = [
+            record("a", Some("b")),
+            record("b", Some("a")),
+            record("c", None),
+        ];
+        let tree = folder_tree(&folders);
+        let mut ids: Vec<&str> = tree.iter().map(|(_, folder)| folder.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_and_shift_clicks_mark_several_mails_and_one_action_moves_them_all(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::sync::{Request, Target};
+
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        let click = |cx: &mut gpui_kit::VisualTestContext, id: &str, ctrl: bool, shift: bool| {
+            view.update(cx, |view, cx| {
+                view.click_message(id.into(), ctrl, shift, cx)
+            })
+        };
+        let marked =
+            |cx: &mut gpui_kit::VisualTestContext| view.read_with(cx, |view, _| view.marks.len());
+        click(cx, "demo-1", false, false);
+        // Ctrl+click adds to the open mail; shift+click takes the range from the anchor.
+        click(cx, "demo-3", true, false);
+        click(cx, "demo-5", true, false);
+        assert_eq!(marked(cx), 3);
+        click(cx, "demo-1", false, false);
+        assert_eq!(marked(cx), 0);
+        click(cx, "demo-2", false, true);
+        assert_eq!(marked(cx), 2, "demo-1 and demo-2");
+        click(cx, "demo-4", false, true);
+        assert_eq!(marked(cx), 4, "demo-1 to demo-4");
+        while requests.try_recv().is_ok() {}
+
+        // One Move per marked mail.
+        view.update(cx, |view, cx| view.move_selected(Target::Deleted, cx));
+        let mut moved = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            if let Request::Move(id, Target::Deleted) = request {
+                moved.push(id);
+            }
+        }
+        assert_eq!(moved, ["demo-1", "demo-2", "demo-3", "demo-4"]);
+    }
+
+    #[gpui_kit::test]
+    fn marked_mails_are_read_and_flagged_together(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                None,
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        // demo-0, demo-3 and demo-6 are unread, demo-1 is read.
+        view.update(cx, |view, cx| {
+            view.click_message("demo-0".into(), false, false, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.click_message("demo-3".into(), true, false, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.click_message("demo-1".into(), true, false, cx)
+        });
+        let read = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                ["demo-0", "demo-1", "demo-3"]
+                    .map(|id| view.messages.iter().find(|m| m.id == id).unwrap().is_read)
+            })
+        };
+        // Opening demo-0 read it; demo-3 is still unread, so the action marks all as read.
+        assert_eq!(read(cx), [true, true, false]);
+        view.update(cx, |view, cx| view.toggle_read_targets(cx));
+        assert_eq!(read(cx), [true, true, true]);
+        // All read now: the same action marks all unread.
+        view.update(cx, |view, cx| view.toggle_read_targets(cx));
+        assert_eq!(read(cx), [false, false, false]);
+
+        let flagged = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                ["demo-0", "demo-1", "demo-3"].map(|id| {
+                    view.messages
+                        .iter()
+                        .find(|m| m.id == id)
+                        .unwrap()
+                        .is_flagged
+                })
+            })
+        };
+        view.update(cx, |view, cx| view.toggle_flag_targets(cx));
+        assert_eq!(flagged(cx), [true, true, true]);
+        view.update(cx, |view, cx| view.toggle_flag_targets(cx));
+        assert_eq!(flagged(cx), [false, false, false]);
     }
 
     #[gpui_kit::test]

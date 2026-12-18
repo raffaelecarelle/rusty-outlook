@@ -101,7 +101,7 @@ pub fn prepare(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{POLICY}\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
-         <style>body{{margin:0}}</style>{styles}</head><body{attrs}>{inner}</body></html>"
+         <style>body{{margin:12px 16px}}</style>{styles}</head><body{attrs}>{inner}</body></html>"
     ))
 }
 
@@ -428,6 +428,17 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_that_sets_its_own_margin_comes_after_the_default_one() {
+        // The default margin is only a default: `<body style="margin:0">` and a `body{margin:0}`
+        // rule of the mail both win over it (same weight, later or inline).
+        let out = out("<style>body{margin:0}</style><p>x</p>");
+        assert!(
+            out.find("body{margin:12px 16px}").unwrap() < out.find("body{margin:0}").unwrap(),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn the_shell_has_the_policy_first() {
         let out = out("<style>p{color:red}</style><p>x</p>");
         let policy = out.find("Content-Security-Policy").expect("policy");
@@ -437,11 +448,11 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("name=\"viewport\"") && out.contains("body{margin:0}"),
+            out.contains("name=\"viewport\"") && out.contains("body{margin:12px 16px}"),
             "{out}"
         );
         assert!(
-            out.find("body{margin:0}").unwrap() < out.find("p{color:red}").unwrap(),
+            out.find("body{margin:12px 16px}").unwrap() < out.find("p{color:red}").unwrap(),
             "{out}"
         );
     }
