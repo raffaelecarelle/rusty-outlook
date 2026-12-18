@@ -4,6 +4,7 @@
 
 pub mod canvas;
 pub mod engine;
+pub mod select;
 pub mod snapshot;
 
 /// Altezza massima di una mail: oltre, il layout viene tagliato (`Layout::truncated`).
@@ -124,26 +125,16 @@ impl Layout {
     /// Il testo della mail in ordine di lettura: una riga per ogni fila di testi alla stessa
     /// altezza, in ordine da sinistra a destra.
     pub fn plain_text(&self) -> String {
-        let mut texts: Vec<(&Rect, &str)> = self
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Text { rect, text, .. } => Some((rect, text.as_str())),
-                _ => None,
-            })
-            .collect();
-        texts.sort_by(|a, b| (a.0.y, a.0.x).partial_cmp(&(b.0.y, b.0.x)).unwrap());
+        let order = self.reading_order();
+        let starts = self.line_starts(&order);
         let mut out = String::new();
-        let mut line_top: Option<(f32, f32)> = None;
-        for (rect, text) in texts {
-            let same_line = matches!(line_top, Some((top, height)) if rect.y - top < height / 2.);
-            if line_top.is_some() {
-                out.push(if same_line { ' ' } else { '\n' });
+        for (n, &at) in order.iter().enumerate() {
+            if n > 0 {
+                out.push(if starts[n] { '\n' } else { ' ' });
             }
-            if !same_line {
-                line_top = Some((rect.y, rect.h));
+            if let Item::Text { text, .. } = &self.items[at] {
+                out.push_str(text);
             }
-            out.push_str(text);
         }
         out
     }
@@ -158,7 +149,12 @@ impl Layout {
 
     /// Le voci che toccano la fascia verticale `top..bottom`.
     pub fn visible(&self, top: f32, bottom: f32) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(move |item| {
+        self.visible_indexed(top, bottom).map(|(_, item)| item)
+    }
+
+    /// Come `visible`, con l'indice di ogni voce in `items`.
+    pub fn visible_indexed(&self, top: f32, bottom: f32) -> impl Iterator<Item = (usize, &Item)> {
+        self.items.iter().enumerate().filter(move |(_, item)| {
             let rect = item.rect();
             rect.y < bottom && rect.y + rect.h > top
         })

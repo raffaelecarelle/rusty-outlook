@@ -1,14 +1,17 @@
 //! Dipinge un `Layout` con GPUI: scatole, testi, immagini; i link si leggono dal layout.
 //! Si dipinge solo ciò che tocca l'area visibile (la maschera di contenuto della finestra).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use gpui_kit::*;
 
+use super::select::{Piece, Pos};
 use super::{Color as MailColor, Font as MailFont, Item, Layout, Rect as MailRect, Side};
 
 /// La famiglia usata quando quella della mail non è installata.
@@ -204,24 +207,120 @@ impl<V: Clone> Lru<V> {
     }
 }
 
+/// La selezione del testo col mouse nel pannello: da dove si è partiti, fin dove si è trascinato
+/// e di quale layout si parla (la selezione di un altro layout non conta).
+#[derive(Default)]
+pub struct Selection {
+    anchor: Option<Pos>,
+    head: Option<Pos>,
+    dragging: bool,
+    owner: usize,
+}
+
+pub type SharedSelection = Rc<RefCell<Selection>>;
+
+impl Selection {
+    fn id(layout: &Layout) -> usize {
+        layout as *const Layout as usize
+    }
+
+    /// Comincia a selezionare in `pos` (il clic giù).
+    pub fn begin(&mut self, layout: &Layout, pos: Pos) {
+        *self = Selection {
+            anchor: Some(pos),
+            head: Some(pos),
+            dragging: true,
+            owner: Self::id(layout),
+        };
+    }
+
+    pub fn drag(&mut self, pos: Pos) {
+        if self.anchor.is_some() {
+            self.head = Some(pos);
+        }
+    }
+
+    /// Il mouse è stato rilasciato.
+    pub fn finish(&mut self) {
+        self.dragging = false;
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn clear(&mut self) {
+        *self = Selection::default();
+    }
+
+    /// Seleziona tutto il testo.
+    pub fn select_all(&mut self, layout: &Layout) {
+        let order = layout.reading_order();
+        let (Some(&first), Some(&last)) = (order.first(), order.last()) else {
+            return self.clear();
+        };
+        let end = match &layout.items[last] {
+            Item::Text { text, .. } => text.len(),
+            _ => 0,
+        };
+        *self = Selection {
+            anchor: Some(Pos {
+                item: first,
+                offset: 0,
+            }),
+            head: Some(Pos {
+                item: last,
+                offset: end,
+            }),
+            dragging: false,
+            owner: Self::id(layout),
+        };
+    }
+
+    fn range(&self, layout: &Layout) -> Option<(Pos, Pos)> {
+        match (self.anchor, self.head) {
+            (Some(a), Some(b)) if self.owner == Self::id(layout) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// Il testo selezionato; `None` se non c'è nulla (un clic senza trascinare non seleziona).
+    pub fn text(&self, layout: &Layout) -> Option<String> {
+        let (a, b) = self.range(layout)?;
+        Some(layout.text_between(a, b)).filter(|text| !text.is_empty())
+    }
+
+    fn pieces(&self, layout: &Layout) -> Vec<Piece> {
+        self.range(layout)
+            .map(|(a, b)| layout.selected_pieces(a, b))
+            .unwrap_or_default()
+    }
+}
+
 /// Il layout di una mail come elemento: largo quanto lo spazio, alto come il layout. Va in un
 /// contenitore che scorre.
-pub fn mail_canvas(layout: Arc<Layout>) -> impl IntoElement {
+pub fn mail_canvas(layout: Arc<Layout>, selection: SharedSelection) -> impl IntoElement {
     let height = layout.height;
     canvas(
         move |bounds, window, _| {
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
             (layout, hitbox)
         },
-        move |bounds, (layout, hitbox), window, cx| paint(bounds, layout, hitbox, window, cx),
+        move |bounds, (layout, hitbox), window, cx| {
+            paint(bounds, layout, hitbox, selection.clone(), window, cx)
+        },
     )
     .w_full()
     .h(px(height))
 }
 
-/// Mette il testo della mail negli appunti, una riga per ogni fila di testi.
-pub fn copy_text(layout: &Layout, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(layout.plain_text()));
+/// Mette negli appunti il testo selezionato o, se non c'è selezione, tutto il testo della mail
+/// (una riga per ogni fila di testi).
+pub fn copy_text(layout: &Layout, selection: &Selection, cx: &mut App) {
+    let text = selection
+        .text(layout)
+        .unwrap_or_else(|| layout.plain_text());
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
 /// Un elemento senza altezza che dice la larghezza dello spazio in cui sta, a ogni disegno.
@@ -238,6 +337,7 @@ fn paint(
     bounds: Bounds<Pixels>,
     layout: Arc<Layout>,
     hitbox: Hitbox,
+    selection: SharedSelection,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -258,7 +358,13 @@ fn paint(
             .get_or_insert_with(|| window.text_system().all_font_names())
             .clone()
     };
-    for item in layout.visible(top, bottom) {
+    let pieces: HashMap<usize, std::ops::Range<usize>> = selection
+        .borrow()
+        .pieces(&layout)
+        .into_iter()
+        .map(|piece| (piece.item, piece.range))
+        .collect();
+    for (index, item) in layout.visible_indexed(top, bottom) {
         match item {
             Item::Box { .. } => {
                 let (quad_spec, strips) = shapes(item);
@@ -295,9 +401,21 @@ fn paint(
                 underline,
                 strike,
             } => {
-                paint_text(
-                    origin, rect, text, font, color, *underline, *strike, &fonts, window, cx,
-                );
+                let Some(line) =
+                    shaped_line(text, font, color, *underline, *strike, &fonts, window)
+                else {
+                    continue;
+                };
+                if let Some(range) = pieces.get(&index) {
+                    let (from, to) = (line.x_for_index(range.start), line.x_for_index(range.end));
+                    let area = Bounds::new(
+                        point(origin.x + px(rect.x) + from, origin.y + px(rect.y)),
+                        size(to - from, px(rect.h)),
+                    );
+                    window.paint_quad(fill(area, hsla_selection()));
+                }
+                let at = point(origin.x + px(rect.x), origin.y + px(rect.y));
+                let _ = line.paint(at, px(rect.h), TextAlign::Left, None, window, cx);
             }
             Item::Image { rect, data } => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -323,35 +441,118 @@ fn paint(
     let at = move |position: Point<Pixels>| position - origin;
     if hitbox.is_hovered(window) {
         let mouse = at(window.mouse_position());
-        if layout
-            .link_at(f32::from(mouse.x), f32::from(mouse.y))
-            .is_some()
-        {
+        let (x, y) = (f32::from(mouse.x), f32::from(mouse.y));
+        let over_text = layout
+            .nearest_text(x, y)
+            .is_some_and(|item| layout.items[item].rect().contains(x, y));
+        if layout.link_at(x, y).is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+        } else if over_text {
+            window.set_cursor_style(CursorStyle::IBeam, &hitbox);
         }
     }
-    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+    {
+        let (layout, selection, fonts, hitbox) = (
+            layout.clone(),
+            selection.clone(),
+            fonts.clone(),
+            hitbox.clone(),
+        );
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let spot = at(event.position);
+            let (x, y) = (f32::from(spot.x), f32::from(spot.y));
+            if let Some(href) = layout.link_at(x, y)
+                && ["http://", "https://", "mailto:"]
+                    .iter()
+                    .any(|scheme| href.to_ascii_lowercase().starts_with(scheme))
+            {
+                cx.open_url(href);
+                return;
+            }
+            match pos_at(&layout, &fonts, window, x, y) {
+                Some(pos) => selection.borrow_mut().begin(&layout, pos),
+                None => selection.borrow_mut().clear(),
+            }
+            window.refresh();
+        });
+    }
+    {
+        let (layout, selection, fonts) = (layout.clone(), selection.clone(), fonts.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            if phase != DispatchPhase::Bubble || !selection.borrow().dragging() {
+                return;
+            }
+            let spot = at(event.position);
+            if let Some(pos) = pos_at(
+                &layout,
+                &fonts,
+                window,
+                f32::from(spot.x),
+                f32::from(spot.y),
+            ) {
+                selection.borrow_mut().drag(pos);
+                window.refresh();
+            }
+        });
+    }
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
-            || !hitbox.is_hovered(window)
+            || !selection.borrow().dragging()
         {
             return;
         }
-        let spot = at(event.position);
-        if let Some(href) = layout.link_at(f32::from(spot.x), f32::from(spot.y))
-            && ["http://", "https://", "mailto:"]
-                .iter()
-                .any(|scheme| href.to_ascii_lowercase().starts_with(scheme))
-        {
-            cx.open_url(href);
+        selection.borrow_mut().finish();
+        // As in other Linux programs: what is selected can be pasted with the middle button.
+        if let Some(text) = selection.borrow().text(&layout) {
+            cx.write_to_primary(ClipboardItem::new_string(text));
         }
+        window.refresh();
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_text(
-    origin: Point<Pixels>,
-    rect: &MailRect,
+/// Il colore dell'evidenziazione della selezione.
+fn hsla_selection() -> Hsla {
+    hsla_from(0.58, 0.9, 0.55, 0.35)
+}
+
+fn hsla_from(h: f32, s: f32, l: f32, a: f32) -> Hsla {
+    Hsla { h, s, l, a }
+}
+
+/// Il punto del testo sotto `(x, y)` (coordinate del layout): il testo più vicino e il
+/// carattere più vicino in quel testo.
+fn pos_at(layout: &Layout, fonts: &[String], window: &mut Window, x: f32, y: f32) -> Option<Pos> {
+    let item = layout.nearest_text(x, y)?;
+    let Item::Text {
+        rect,
+        text,
+        font,
+        color,
+        underline,
+        strike,
+    } = &layout.items[item]
+    else {
+        return None;
+    };
+    let Some(line) = shaped_line(text, font, color, *underline, *strike, fonts, window) else {
+        return Some(Pos { item, offset: 0 });
+    };
+    let mut offset = line.closest_index_for_x(px(x - rect.x)).min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    Some(Pos { item, offset })
+}
+
+/// Il testo già composto con il suo carattere; `None` se è vuoto.
+fn shaped_line(
     text: &str,
     font: &MailFont,
     color: &MailColor,
@@ -359,11 +560,11 @@ fn paint_text(
     strike: bool,
     fonts: &[String],
     window: &mut Window,
-    cx: &mut App,
-) {
+) -> Option<ShapedLine> {
+    // Same length as the original: a newline becomes a space, so the offsets agree.
     let text = text.replace('\n', " ");
     if text.is_empty() {
-        return;
+        return None;
     }
     let color = hsla(color);
     let run = TextRun {
@@ -391,11 +592,11 @@ fn paint_text(
             color: Some(color),
         }),
     };
-    let line = window
-        .text_system()
-        .shape_line(text.into(), px(font.size), &[run], None);
-    let at = point(origin.x + px(rect.x), origin.y + px(rect.y));
-    let _ = line.paint(at, px(rect.h), TextAlign::Left, None, window, cx);
+    Some(
+        window
+            .text_system()
+            .shape_line(text.into(), px(font.size), &[run], None),
+    )
 }
 
 #[cfg(test)]
@@ -406,8 +607,10 @@ mod tests {
         AvailableSpace, ImageFormat, ParentElement, TestAppContext, div, point, px, size,
     };
 
+    use super::Pos;
     use super::{
-        FALLBACK_FAMILY, Lru, copy_text, mail_canvas, picture_format, resolve_family, shapes,
+        FALLBACK_FAMILY, Lru, Selection, copy_text, mail_canvas, picture_format, resolve_family,
+        shapes,
     };
     use crate::layout::{Color, Font, Item, Layout, Rect, Side};
 
@@ -565,7 +768,7 @@ mod tests {
             AvailableSpace::Definite(px(400.)),
         );
         cx.draw(point(px(0.), px(0.)), space, |_, _| {
-            div().child(mail_canvas(Arc::new(layout)))
+            div().child(mail_canvas(Arc::new(layout), Default::default()))
         });
         let empty = Layout {
             width: 620.,
@@ -574,7 +777,7 @@ mod tests {
             items: vec![],
         };
         cx.draw(point(px(0.), px(0.)), space, |_, _| {
-            div().child(mail_canvas(Arc::new(empty)))
+            div().child(mail_canvas(Arc::new(empty), Default::default()))
         });
     }
 
@@ -594,12 +797,58 @@ mod tests {
             truncated: false,
             items: vec![line(0., "uno"), line(40., "due")],
         };
-        cx.update(|cx| copy_text(&layout, cx));
+        let mut selection = Selection::default();
+        // Nothing selected: everything is copied.
+        cx.update(|cx| copy_text(&layout, &selection, cx));
         assert_eq!(
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
                 .as_deref(),
             Some("uno\ndue")
         );
+        // A selection: only that.
+        selection.begin(&layout, Pos { item: 1, offset: 1 });
+        selection.drag(Pos { item: 1, offset: 3 });
+        cx.update(|cx| copy_text(&layout, &selection, cx));
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("ue")
+        );
+    }
+
+    #[test]
+    fn a_selection_is_text_only_after_a_drag_and_goes_with_its_layout() {
+        let line = |y: f32, s: &str| Item::Text {
+            rect: rect(0., y, 40., 20.),
+            text: s.to_owned(),
+            font: Font::default(),
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        };
+        let layout = Layout {
+            width: 620.,
+            height: 100.,
+            truncated: false,
+            items: vec![line(0., "uno"), line(40., "due")],
+        };
+        let mut selection = Selection::default();
+        assert_eq!(selection.text(&layout), None);
+        selection.begin(&layout, Pos { item: 0, offset: 1 });
+        // A click without a drag selects nothing.
+        assert_eq!(selection.text(&layout), None);
+        selection.drag(Pos { item: 1, offset: 2 });
+        assert_eq!(selection.text(&layout).as_deref(), Some("no\ndu"));
+        assert!(selection.dragging());
+        selection.finish();
+        assert!(!selection.dragging());
+        // Another layout (a resize, another mail): the selection is gone.
+        let other = layout.clone();
+        selection.begin(&other, Pos { item: 0, offset: 0 });
+        assert_eq!(selection.text(&other), None);
+        selection.select_all(&layout);
+        assert_eq!(selection.text(&layout), Some(layout.plain_text()));
     }
 }

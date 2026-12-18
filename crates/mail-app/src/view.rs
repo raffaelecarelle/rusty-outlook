@@ -27,7 +27,7 @@ use store::{MailFolderRecord, MailMessageRecord, Store};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::layout::Layout;
-use crate::layout::canvas::{copy_text, mail_canvas, width_probe};
+use crate::layout::canvas::{SharedSelection, copy_text, mail_canvas, width_probe};
 use crate::layout::engine::{LayoutEngine, Priority};
 use crate::renders::{Renders, Show};
 use crate::sync::{
@@ -222,6 +222,10 @@ pub struct MailView {
     /// What the pane drew last (see `show_kind`), to redraw when it changes.
     drawn_kind: u8,
     pumping: bool,
+    /// The text selected with the mouse in the reading pane, and the focus that lets Ctrl+C and
+    /// Ctrl+A reach it.
+    selection: SharedSelection,
+    body_focus: FocusHandle,
 }
 
 impl MailView {
@@ -318,6 +322,8 @@ impl MailView {
             width_seen: (0, Instant::now()),
             drawn_kind: 0,
             pumping: false,
+            selection: SharedSelection::default(),
+            body_focus: cx.focus_handle(),
         };
         view.engine = view.new_engine();
         view.load();
@@ -1127,6 +1133,7 @@ impl MailView {
         self.load_categories(&id);
         self.selected = Some(id);
         self.body_lines = BODY_LINES;
+        self.selection.borrow_mut().clear();
         self.pump(cx);
         cx.notify();
     }
@@ -1250,6 +1257,8 @@ impl MailView {
             let kind = self.show_kind(&id, now);
             if kind != self.drawn_kind {
                 self.drawn_kind = kind;
+                // Another picture: the old selection no longer points at anything.
+                self.selection.borrow_mut().clear();
                 changed = true;
             }
         }
@@ -1905,12 +1914,28 @@ impl MailView {
     fn canvas_body(&self, layout: &Arc<Layout>, cx: &mut Context<Self>) -> AnyElement {
         let width = self.pane_width.clone();
         let copied = layout.clone();
+        let selection = self.selection.clone();
         v_flex()
             .id("body")
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
             .pb(px(12.))
+            .track_focus(&self.body_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.body_focus, cx)),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if keys.modifiers.control && !keys.modifiers.shift {
+                    match keys.key.as_str() {
+                        "c" => this.copy_selection(cx),
+                        "a" => this.select_all_text(cx),
+                        _ => {}
+                    }
+                }
+            }))
             .child(width_probe(move |w| width.set(w)))
             .child(
                 h_flex().justify_end().child(
@@ -1923,11 +1948,13 @@ impl MailView {
                         .text_color(theme::text_muted())
                         .cursor_pointer()
                         .hover(|button| button.bg(theme::row_hover()))
-                        .on_click(cx.listener(move |_, _, _, cx| copy_text(&copied, cx)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            copy_text(&copied, &selection.borrow(), cx)
+                        }))
                         .child("Copy text"),
                 ),
             )
-            .child(mail_canvas(layout.clone()))
+            .child(mail_canvas(layout.clone(), self.selection.clone()))
             .when(layout.truncated, |body| {
                 body.child(
                     div()
@@ -1938,6 +1965,32 @@ impl MailView {
                 )
             })
             .into_any_element()
+    }
+
+    /// The layout drawn for the open mail, if any.
+    fn shown_layout(&self) -> Option<Arc<Layout>> {
+        let id = self.selected.as_ref()?;
+        match self.renders.show(id, Instant::now()) {
+            Show::Layout(layout) => Some(layout),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+C in the reading pane: the selected text, when there is some.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        if let Some(layout) = self.shown_layout()
+            && let Some(text) = self.selection.borrow().text(&layout)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Ctrl+A in the reading pane.
+    fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        if let Some(layout) = self.shown_layout() {
+            self.selection.borrow_mut().select_all(&layout);
+            cx.notify();
+        }
     }
 
     /// The reading pane while the layout is on its way: it also measures the pane.
