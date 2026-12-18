@@ -356,27 +356,19 @@ async fn sync_loop(
             }
             if crate::settings::Settings::load().notifications {
                 let inbox = mail.inbox_id().await?;
-                for folder in store.mail_folders()? {
-                    let is_inbox = folder.id == inbox;
-                    if !is_inbox && crate::notify::quiet_folder(&folder.name) {
-                        continue;
-                    }
-                    let before = unread_counts.insert(folder.id.clone(), folder.unread);
-                    let rose = before.is_some_and(|before| folder.unread > before);
+                let folders = store.mail_folders()?;
+                for (id, place) in crate::notify::to_watch(&folders, &inbox, &mut unread_counts) {
                     // The Inbox is read every round, even when another folder is open.
-                    if !(is_inbox || rose) {
-                        continue;
-                    }
-                    if current.as_deref() != Some(folder.id.as_str()) {
+                    if current.as_deref() != Some(id.as_str()) {
                         timed(
                             "sync_folder (watched)",
-                            mail_sync::sync_folder(mail, store, &folder.id),
+                            mail_sync::sync_folder(mail, store, &id),
                         )
                         .await?;
                     }
-                    let unread = store.mail_messages(&folder.id, 50)?;
-                    let place = (!is_inbox).then_some(folder.name.as_str());
-                    for (title, text) in crate::notify::new_mail(&mut rung, started, place, &unread)
+                    let unread = store.mail_messages(&id, 50)?;
+                    for (title, text) in
+                        crate::notify::new_mail(&mut rung, started, place.as_deref(), &unread)
                     {
                         crate::notify::show(&title, &text);
                     }

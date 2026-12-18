@@ -45,6 +45,56 @@ pub fn quiet_folder(name: &str) -> bool {
     NAMES.contains(&name.trim().to_lowercase().as_str())
 }
 
+/// The folders to read for new mail this round, with the place to name in the notification:
+/// the Inbox always (no place), any other folder, subfolders included, only when its unread
+/// count rose since the last round (a server rule filed mail there). The first sight of a
+/// folder only records its count; `counts` keeps them. Quiet folders are skipped. A place is the
+/// path under the Inbox ("Elco / Issues"), so same-named subfolders can be told apart.
+pub fn to_watch(
+    folders: &[store::MailFolderRecord],
+    inbox: &str,
+    counts: &mut std::collections::HashMap<String, u32>,
+) -> Vec<(String, Option<String>)> {
+    let mut watched = Vec::new();
+    for folder in folders {
+        let is_inbox = folder.id == inbox;
+        if !is_inbox && quiet_folder(&folder.name) {
+            continue;
+        }
+        let before = counts.insert(folder.id.clone(), folder.unread);
+        let rose = before.is_some_and(|before| folder.unread > before);
+        if is_inbox {
+            watched.push((folder.id.clone(), None));
+        } else if rose {
+            watched.push((folder.id.clone(), Some(path_under(folders, inbox, folder))));
+        }
+    }
+    watched
+}
+
+/// "Parent / Child" from the first folder under the Inbox down to `folder`.
+fn path_under(
+    folders: &[store::MailFolderRecord],
+    inbox: &str,
+    folder: &store::MailFolderRecord,
+) -> String {
+    let mut names = vec![folder.name.as_str()];
+    let mut seen = HashSet::from([folder.id.as_str()]);
+    let mut up = folder;
+    while let Some(parent) = up
+        .parent_id
+        .as_deref()
+        .filter(|parent| *parent != inbox)
+        .and_then(|parent| folders.iter().find(|other| other.id == parent))
+        .filter(|parent| seen.insert(parent.id.as_str()))
+    {
+        names.push(parent.name.as_str());
+        up = parent;
+    }
+    names.reverse();
+    names.join(" / ")
+}
+
 /// The notifications for unread messages of `folder` that came in since `since` (seconds) and
 /// have not rung yet; `rung` keeps what did. One each for up to three, else a single one that
 /// counts them. A message of a folder other than the Inbox says which folder in its text.
@@ -132,6 +182,68 @@ mod tests {
             from_name: Some("Ann Example".into()),
             ..Default::default()
         }
+    }
+
+    fn folder(id: &str, name: &str, parent: &str, unread: u32) -> store::MailFolderRecord {
+        store::MailFolderRecord {
+            id: id.into(),
+            name: name.into(),
+            parent_id: Some(parent.into()),
+            unread,
+            total: 0,
+        }
+    }
+
+    #[test]
+    fn a_rise_in_a_subfolder_is_watched_and_named_by_its_path_under_the_inbox() {
+        use std::collections::HashMap;
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let tree = |issues: u32| {
+            vec![
+                folder("inbox", "Inbox", "root", 0),
+                folder("elco", "Elco", "inbox", 0),
+                folder("elco-issues", "Issues", "elco", issues),
+                folder("sf", "SFPackaging", "inbox", 0),
+                folder("sf-issues", "Issues", "sf", 0),
+            ]
+        };
+        // First sight only records the counts; the Inbox is always read, with no place.
+        assert_eq!(
+            super::to_watch(&tree(3), "inbox", &mut counts),
+            [("inbox".to_owned(), None)]
+        );
+        // The same count again: nothing but the Inbox.
+        assert_eq!(super::to_watch(&tree(3), "inbox", &mut counts).len(), 1);
+        // One more unread in Elco / Issues: that folder is read, named with its parent, so it
+        // cannot be mistaken for the Issues folder of another customer.
+        assert_eq!(
+            super::to_watch(&tree(4), "inbox", &mut counts),
+            [
+                ("inbox".to_owned(), None),
+                ("elco-issues".to_owned(), Some("Elco / Issues".to_owned())),
+            ]
+        );
+        // A fall and the same count after it ring nothing.
+        assert_eq!(super::to_watch(&tree(2), "inbox", &mut counts).len(), 1);
+        assert_eq!(super::to_watch(&tree(2), "inbox", &mut counts).len(), 1);
+    }
+
+    #[test]
+    fn quiet_subfolders_and_folder_cycles_do_not_ring_or_loop() {
+        use std::collections::HashMap;
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let tree = |unread: u32| {
+            vec![
+                folder("inbox", "Inbox", "root", 0),
+                folder("junk", "Junk Email", "inbox", unread),
+                folder("a", "A", "b", unread),
+                folder("b", "B", "a", unread),
+            ]
+        };
+        super::to_watch(&tree(0), "inbox", &mut counts);
+        let watched = super::to_watch(&tree(5), "inbox", &mut counts);
+        let ids: Vec<&str> = watched.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["inbox", "a", "b"], "junk is quiet, the cycle ends");
     }
 
     #[test]

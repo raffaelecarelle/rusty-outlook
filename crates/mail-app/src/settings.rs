@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
-    /// A desktop notification for new mail in the Inbox and for event reminders.
+    /// A desktop notification for new mail in the Inbox and its subfolders, and for event reminders.
     pub notifications: bool,
 }
 
