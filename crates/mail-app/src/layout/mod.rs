@@ -2,6 +2,7 @@
 //! posizionati. Il pittore (`canvas`) lo disegna, il lettore (`snapshot`) lo ricava dallo
 //! snapshot del DOM.
 
+pub mod canvas;
 pub mod engine;
 pub mod snapshot;
 
