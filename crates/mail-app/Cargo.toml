@@ -20,10 +20,10 @@ graph.workspace = true
 mail-sync = { path = "../mail-sync" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 scraper.workspace = true
+serde_json.workspace = true
 session.workspace = true
 store.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
