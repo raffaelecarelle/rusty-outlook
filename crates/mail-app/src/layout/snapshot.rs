@@ -386,7 +386,20 @@ pub fn parse(snapshot: &Value, width: f32) -> Result<Layout, String> {
                     let text = if preformatted {
                         raw.trim_end_matches('\n').to_owned()
                     } else {
-                        raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                        // One space stays at each end where there was whitespace: the box is as
+                        // wide as the text drawn with them, and the neighbours depend on it.
+                        let words = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if words.is_empty() {
+                            words
+                        } else {
+                            let lead = raw.starts_with(char::is_whitespace);
+                            let trail = raw.ends_with(char::is_whitespace);
+                            format!(
+                                "{}{words}{}",
+                                if lead { " " } else { "" },
+                                if trail { " " } else { "" }
+                            )
+                        }
                     };
                     if text.is_empty() {
                         continue;
@@ -732,6 +745,32 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["dentro"]);
+    }
+
+    #[test]
+    fn collapsed_whitespace_keeps_one_space_at_each_end_of_a_run() {
+        let mut s = Snap::new();
+        let body = html_body(&mut s);
+        let p = s.element(
+            body as i64,
+            "P",
+            &[],
+            Some([0., 0., 300., 20.]),
+            &[("display", "block")],
+        );
+        // The box is as wide as " mail   with " drawn, spaces included; the text must say so,
+        // or the neighbours of an inline run (bold, italic) touch.
+        s.text_node(p, "  mail   with\n ", &[([10., 0., 68., 20.], 0, 15)]);
+        let layout = parse(&s.json(100.), 620.).unwrap();
+        let texts: Vec<&str> = layout
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, [" mail with "]);
     }
 
     #[test]

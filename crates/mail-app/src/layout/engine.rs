@@ -588,6 +588,29 @@ mod tests {
 
     #[test]
     #[ignore = "needs a Chromium on port 9444"]
+    fn inline_runs_keep_the_space_between_them() {
+        let chrome = Chrome::start();
+        let engine = chrome.engine();
+        let html = "<p>this is <b>HTML</b> mail with <i>formatting</i> and more</p>";
+        let layout = lay_out(&engine, "a", html, 620);
+        let texts: Vec<(f32, f32, &str)> = layout
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text { rect, text, .. } => Some((rect.x, rect.w, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        println!("{texts:?}");
+        // Whatever the boxes are, the line read back has every space.
+        assert_eq!(
+            layout.plain_text(),
+            "this is HTML mail with formatting and more"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a Chromium on port 9444"]
     fn resize_relayouts() {
         let chrome = Chrome::start();
         let engine = chrome.engine();

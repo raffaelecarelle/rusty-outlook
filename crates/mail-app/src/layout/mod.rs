@@ -122,23 +122,6 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Il testo della mail in ordine di lettura: una riga per ogni fila di testi alla stessa
-    /// altezza, in ordine da sinistra a destra.
-    pub fn plain_text(&self) -> String {
-        let order = self.reading_order();
-        let starts = self.line_starts(&order);
-        let mut out = String::new();
-        for (n, &at) in order.iter().enumerate() {
-            if n > 0 {
-                out.push(if starts[n] { '\n' } else { ' ' });
-            }
-            if let Item::Text { text, .. } = &self.items[at] {
-                out.push_str(text);
-            }
-        }
-        out
-    }
-
     /// L'indirizzo del link sopra al punto, se c'è: vince quello dipinto per ultimo.
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         self.items.iter().rev().find_map(|item| match item {
@@ -205,6 +188,62 @@ mod tests {
             text(0., 40., "tre"),
         ]);
         assert_eq!(layout.plain_text(), "uno due\ntre");
+    }
+
+    #[test]
+    fn plain_text_trusts_the_spaces_inside_adjacent_texts() {
+        // Boxes as Chrome gives them for `this is <b>HTML</b> mail with`: they touch, and the
+        // spaces live inside the texts. Nothing is doubled, nothing is lost.
+        let wide = |x: f32, w: f32, s: &str| Item::Text {
+            rect: Rect {
+                x,
+                y: 0.,
+                w,
+                h: 20.,
+            },
+            text: s.into(),
+            font: Font::default(),
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        };
+        let layout = layout(vec![
+            wide(8., 41.8, "this is "),
+            wide(49.8, 48.9, "HTML"),
+            wide(98.7, 68.9, " mail with "),
+            wide(250., 30., "far"),
+        ]);
+        // A gap of 80 px with no spaces: a space; a line end drops its trailing space.
+        assert_eq!(layout.plain_text(), "this is HTML mail with far");
+        let second_line = Layout {
+            items: vec![wide(0., 40., "one "), wide(0., 40., "two")]
+                .into_iter()
+                .enumerate()
+                .map(|(n, item)| match item {
+                    Item::Text {
+                        rect,
+                        text,
+                        font,
+                        color,
+                        underline,
+                        strike,
+                    } => Item::Text {
+                        rect: Rect {
+                            y: n as f32 * 40.,
+                            ..rect
+                        },
+                        text,
+                        font,
+                        color,
+                        underline,
+                        strike,
+                    },
+                    other => other,
+                })
+                .collect(),
+            ..Layout::default()
+        };
+        assert_eq!(second_line.plain_text(), "one\ntwo");
     }
 
     #[test]

@@ -333,6 +333,58 @@ pub fn width_probe(on_width: impl Fn(f32) + 'static) -> impl IntoElement {
     .h(px(0.))
 }
 
+/// Dipinge una scatola: sfondo, bordo e angoli, più le strisce dei bordi diversi tra loro.
+fn paint_box(origin: Point<Pixels>, item: &Item, window: &mut Window) {
+    let (quad_spec, strips) = shapes(item);
+    if let Some(spec) = quad_spec {
+        let [tl, tr, br, bl] = spec.radii;
+        let (width, color) = spec
+            .border
+            .map_or((0., None), |side| (side.width, Some(hsla(&side.color))));
+        window.paint_quad(quad(
+            bounds_of(origin, &spec.rect),
+            Corners {
+                top_left: px(tl),
+                top_right: px(tr),
+                bottom_right: px(br),
+                bottom_left: px(bl),
+            },
+            spec.background
+                .as_ref()
+                .map_or_else(transparent_black, hsla),
+            px(width),
+            color.unwrap_or_else(transparent_black),
+            BorderStyle::Solid,
+        ));
+    }
+    for strip in strips {
+        window.paint_quad(fill(bounds_of(origin, &strip.rect), hsla(&strip.color)));
+    }
+}
+
+/// La pagina bianca sotto la mail: una mail senza sfondo suo si legge su bianco, come in un
+/// browser, anche se l'app è scura (il testo di default è nero). Lo sfondo della mail, se c'è,
+/// ci si dipinge sopra.
+fn backdrop(layout: &Layout) -> Item {
+    Item::Box {
+        rect: MailRect {
+            x: 0.,
+            y: 0.,
+            w: layout.width,
+            h: layout.height,
+        },
+        background: Some(MailColor {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 1.,
+        }),
+        borders: [None; 4],
+        radii: [0.; 4],
+        clip: false,
+    }
+}
+
 fn paint(
     bounds: Bounds<Pixels>,
     layout: Arc<Layout>,
@@ -364,35 +416,10 @@ fn paint(
         .into_iter()
         .map(|piece| (piece.item, piece.range))
         .collect();
+    paint_box(origin, &backdrop(&layout), window);
     for (index, item) in layout.visible_indexed(top, bottom) {
         match item {
-            Item::Box { .. } => {
-                let (quad_spec, strips) = shapes(item);
-                if let Some(spec) = quad_spec {
-                    let [tl, tr, br, bl] = spec.radii;
-                    let (width, color) = spec
-                        .border
-                        .map_or((0., None), |side| (side.width, Some(hsla(&side.color))));
-                    window.paint_quad(quad(
-                        bounds_of(origin, &spec.rect),
-                        Corners {
-                            top_left: px(tl),
-                            top_right: px(tr),
-                            bottom_right: px(br),
-                            bottom_left: px(bl),
-                        },
-                        spec.background
-                            .as_ref()
-                            .map_or_else(transparent_black, hsla),
-                        px(width),
-                        color.unwrap_or_else(transparent_black),
-                        BorderStyle::Solid,
-                    ));
-                }
-                for strip in strips {
-                    window.paint_quad(fill(bounds_of(origin, &strip.rect), hsla(&strip.color)));
-                }
-            }
+            Item::Box { .. } => paint_box(origin, item, window),
             Item::Text {
                 rect,
                 text,
@@ -609,8 +636,8 @@ mod tests {
 
     use super::Pos;
     use super::{
-        FALLBACK_FAMILY, Lru, Selection, copy_text, mail_canvas, picture_format, resolve_family,
-        shapes,
+        FALLBACK_FAMILY, Lru, Selection, backdrop, copy_text, mail_canvas, picture_format,
+        resolve_family, shapes,
     };
     use crate::layout::{Color, Font, Item, Layout, Rect, Side};
 
@@ -673,6 +700,29 @@ mod tests {
         };
         let (quad, strips) = shapes(&boxed([Some(none); 4], [0.; 4], None));
         assert!(quad.is_none() && strips.is_empty());
+    }
+
+    #[test]
+    fn a_mail_without_background_sits_on_an_opaque_white_page() {
+        let layout = Layout {
+            width: 620.,
+            height: 300.,
+            truncated: false,
+            items: vec![],
+        };
+        let (quad, strips) = shapes(&backdrop(&layout));
+        let quad = quad.expect("a quad");
+        assert_eq!(quad.rect, rect(0., 0., 620., 300.));
+        assert_eq!(
+            quad.background,
+            Some(Color {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 1.0
+            })
+        );
+        assert!(strips.is_empty());
     }
 
     #[test]

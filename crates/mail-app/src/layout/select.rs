@@ -14,12 +14,13 @@ pub struct Pos {
 }
 
 /// La parte selezionata di un testo. `new_line`: comincia una riga nuova rispetto al pezzo
-/// prima (il primo pezzo non ha un prima).
+/// prima (il primo pezzo non ha un prima). `gap`: tra i due c'è uno spazio vuoto visibile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub item: usize,
     pub range: Range<usize>,
     pub new_line: bool,
+    pub gap: bool,
 }
 
 impl Layout {
@@ -86,28 +87,65 @@ impl Layout {
             if start >= end {
                 continue;
             }
+            let rect = self.items[order[k]].rect();
+            let gap = pieces.last().is_some_and(|before: &Piece| {
+                let behind = self.items[before.item].rect();
+                behind.x + behind.w + 1. < rect.x
+            });
             pieces.push(Piece {
                 item: order[k],
                 range: start..end,
                 new_line: !pieces.is_empty() && starts[k],
+                gap,
             });
         }
         pieces
     }
 
-    /// Il testo tra `a` e `b`: i testi della stessa riga separati da uno spazio, le righe da un
-    /// a capo (come `plain_text`).
+    /// Il testo tra `a` e `b`. Le righe sono separate da un a capo (senza spazi in fondo); due
+    /// testi della stessa riga si uniscono così come sono, perché gli spazi stanno dentro ai
+    /// testi, e solo se tra i due c'è un vuoto visibile (una cella di tabella accanto all'altra)
+    /// e nessuno dei due ha già lo spazio, se ne mette uno.
     pub fn text_between(&self, a: Pos, b: Pos) -> String {
         let mut out = String::new();
         for (n, piece) in self.selected_pieces(a, b).iter().enumerate() {
+            let text = self
+                .text_of(piece.item)
+                .and_then(|(_, text)| text.get(piece.range.clone()))
+                .unwrap_or("");
             if n > 0 {
-                out.push(if piece.new_line { '\n' } else { ' ' });
+                if piece.new_line {
+                    out.truncate(out.trim_end().len());
+                    out.push('\n');
+                } else if piece.gap
+                    && !out.ends_with(char::is_whitespace)
+                    && !text.starts_with(char::is_whitespace)
+                {
+                    out.push(' ');
+                }
             }
-            if let Some((_, text)) = self.text_of(piece.item) {
-                out.push_str(text.get(piece.range.clone()).unwrap_or(""));
-            }
+            out.push_str(text);
         }
         out
+    }
+
+    /// Tutto il testo della mail, in ordine di lettura.
+    pub fn plain_text(&self) -> String {
+        let order = self.reading_order();
+        let (Some(&first), Some(&last)) = (order.first(), order.last()) else {
+            return String::new();
+        };
+        let end = self.text_of(last).map_or(0, |(_, text)| text.len());
+        self.text_between(
+            Pos {
+                item: first,
+                offset: 0,
+            },
+            Pos {
+                item: last,
+                offset: end,
+            },
+        )
     }
 
     /// Il testo più vicino al punto: quello sotto il punto o, se non ce n'è, il più vicino
