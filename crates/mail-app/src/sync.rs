@@ -713,23 +713,44 @@ async fn serve(
         if let Some(id) = wanted_folder {
             let _ = folder.send(Some(id));
         }
-        let Some(id) = wanted_body else {
-            for id in wanted_prepare {
-                if !requests.is_empty() {
-                    break;
-                }
-                prepare_one(mail, store, &id, bodies).await;
-            }
-            continue;
-        };
-        let known = bodies
-            .lock()
-            .is_ok_and(|bodies| matches!(bodies.get(&id), Some(Ok(body)) if body.complete));
-        if known {
-            continue;
+        let known = wanted_body.as_ref().is_some_and(|id| {
+            bodies
+                .lock()
+                .is_ok_and(|bodies| matches!(bodies.get(id), Some(Ok(body)) if body.complete))
+        });
+        let plan = plan_mails(wanted_body, known, wanted_prepare);
+        if let Some(id) = plan.open {
+            open_body(mail, store, &id, bodies, attachments, status).await;
         }
-        open_body(mail, store, &id, bodies, attachments, status).await;
+        for id in plan.prepare {
+            // A click while preparing goes first.
+            if !requests.is_empty() {
+                break;
+            }
+            prepare_one(mail, store, &id, bodies).await;
+        }
     }
+}
+
+/// What the loop does about mails once the other requests are done.
+struct Mails {
+    open: Option<String>,
+    prepare: Vec<String>,
+}
+
+/// The mail to open (unless its body is already complete) comes first; the ones to prepare
+/// follow in every case, also next to an open (the list of neighbours rides with the click).
+fn plan_mails(body: Option<String>, known: bool, prepare: Vec<String>) -> Mails {
+    Mails {
+        open: body.filter(|_| !known),
+        prepare,
+    }
+}
+
+/// A body is complete, and so cached for good, when the attachment list that the `cid:`
+/// pictures need was read and no web picture is still to come.
+fn is_complete(listing_failed: bool, web_pending: bool) -> bool {
+    !listing_failed && !web_pending
 }
 
 /// Wait this long for the web pictures before showing the mail without the missing ones.
@@ -805,11 +826,13 @@ async fn open_body(
     let wanted = body::image_sources(&content.content_type, &content.content);
     // Pictures sent along are attachments the server does not count in `HasAttachments`, so a
     // `cid:` picture asks for the list too.
+    let mut listing_failed = false;
     let listed = if has_files || wanted.iter().any(|src| is_cid(src)) {
         match mail.attachments(id).await {
             Ok(list) => list,
             Err(error) => {
                 say(status, format!("Could not list the attachments: {error}"));
+                listing_failed = true;
                 Vec::new()
             }
         }
@@ -843,7 +866,8 @@ async fn open_body(
         )
         .await
     };
-    let body = build(&images, true).unwrap_or_else(|| Body::from(text.clone()));
+    let body = build(&images, is_complete(listing_failed, false))
+        .unwrap_or_else(|| Body::from(text.clone()));
     cache_body(store, id, &body, is_draft, now());
     publish(bodies, id, Ok(body));
 }
@@ -874,19 +898,23 @@ async fn prepare_one(mail: &OutlookMail, store: &Store, id: &str, bodies: &Bodie
     }
     let wanted = body::image_sources(&content.content_type, &content.content);
     let (cids, web): (Vec<String>, Vec<String>) = wanted.into_iter().partition(|src| is_cid(src));
+    let mut listing_failed = false;
     let images = if cids.is_empty() {
         HashMap::new()
     } else {
         match mail.attachments(id).await {
             Ok(listed) => images::load_cid(mail, id, &cids, &listed).await,
-            Err(_) => HashMap::new(),
+            Err(_) => {
+                listing_failed = true;
+                HashMap::new()
+            }
         }
     };
     let text = body::to_text(&content.content_type, &content.content);
     let Some(prepared) = prepare::prepare(&content.content_type, &content.content, &images) else {
         return;
     };
-    let body = Body::html(text, prepared, web.is_empty());
+    let body = Body::html(text, prepared, is_complete(listing_failed, !web.is_empty()));
     cache_body(store, id, &body, false, now());
     publish(bodies, id, Ok(body));
 }
@@ -974,6 +1002,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_mails_to_prepare_are_kept_beside_a_body_to_open() {
+        let ids = vec!["near".to_owned()];
+        let plan = plan_mails(Some("open".into()), false, ids.clone());
+        assert_eq!(plan.open.as_deref(), Some("open"));
+        assert_eq!(plan.prepare, ids);
+        // A body already complete is not opened again, the others are still prepared.
+        let plan = plan_mails(Some("open".into()), true, ids.clone());
+        assert_eq!(plan.open, None);
+        assert_eq!(plan.prepare, ids);
+        assert_eq!(plan_mails(None, false, ids.clone()).prepare, ids);
+    }
+
+    #[test]
+    fn a_body_is_complete_only_if_the_attachment_list_was_read_and_no_web_picture_waits() {
+        assert!(is_complete(false, false));
+        assert!(!is_complete(true, false));
+        assert!(!is_complete(false, true));
+    }
 
     #[test]
     fn cached_body_returns_none_for_unknown_and_some_for_stored() {

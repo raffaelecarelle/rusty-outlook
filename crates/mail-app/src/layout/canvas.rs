@@ -148,15 +148,61 @@ fn bounds_of(origin: Point<Pixels>, rect: &MailRect) -> Bounds<Pixels> {
 /// Le immagini già decodificate e i caratteri installati, tenuti tra un disegno e l'altro.
 #[derive(Default)]
 struct Cache {
-    pictures: HashMap<u64, Option<Arc<RenderImage>>>,
+    pictures: Lru<Arc<RenderImage>>,
     fonts: Option<Vec<String>>,
 }
 
 impl Global for Cache {}
 
-/// Quante immagini decodificate si tengono; oltre, si svuota (si ridecodificano al bisogno).
-// ponytail: svuota tutto al limite; una LRU se si vede lavoro sprecato.
+/// Quante immagini decodificate si tengono tra un disegno e l'altro; le meno usate si tolgono
+/// (e si liberano anche dall'atlante della scheda grafica).
 const MAX_PICTURES: usize = 64;
+
+/// Una cache in cui si toglie la voce usata meno di recente. Un'immagine che non si decodifica
+/// resta annotata come tale (`None`), così non si riprova a ogni disegno.
+struct Lru<V> {
+    entries: HashMap<u64, (Option<V>, u64)>,
+    clock: u64,
+}
+
+impl<V> Default for Lru<V> {
+    fn default() -> Self {
+        Lru {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+}
+
+impl<V: Clone> Lru<V> {
+    fn get_or_insert_with(&mut self, key: u64, make: impl FnOnce() -> Option<V>) -> Option<V> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.entry(key).or_insert_with(|| (make(), clock));
+        entry.1 = clock;
+        entry.0.clone()
+    }
+
+    /// Toglie le voci più vecchie finché ne restano al massimo `max`; le rende a chi deve
+    /// liberarle.
+    fn trim(&mut self, max: usize) -> Vec<V> {
+        let mut dropped = Vec::new();
+        while self.entries.len() > max {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some((Some(value), _)) = self.entries.remove(&oldest) {
+                dropped.push(value);
+            }
+        }
+        dropped
+    }
+}
 
 /// Il layout di una mail come elemento: largo quanto lo spazio, alto come il layout. Va in un
 /// contenitore che scorre.
@@ -200,6 +246,11 @@ fn paint(
     let top = f32::from(visible.top() - bounds.top()) - MARGIN;
     let bottom = f32::from(visible.bottom() - bounds.top()) + MARGIN;
     let renderer = cx.svg_renderer();
+    // Before drawing, not during: what was dropped last time leaves the graphics atlas too.
+    let dropped = cx.default_global::<Cache>().pictures.trim(MAX_PICTURES);
+    for image in dropped {
+        let _ = window.drop_image(image);
+    }
     let fonts = {
         let cache = cx.default_global::<Cache>();
         cache
@@ -254,19 +305,12 @@ fn paint(
                 let key = hasher.finish();
                 let image = {
                     let cache = cx.default_global::<Cache>();
-                    if cache.pictures.len() > MAX_PICTURES {
-                        cache.pictures.clear();
-                    }
-                    cache
-                        .pictures
-                        .entry(key)
-                        .or_insert_with(|| {
-                            let (format, bytes) = picture_format(data)?;
-                            Image::from_bytes(format, bytes)
-                                .to_image_data(renderer.clone())
-                                .ok()
-                        })
-                        .clone()
+                    cache.pictures.get_or_insert_with(key, || {
+                        let (format, bytes) = picture_format(data)?;
+                        Image::from_bytes(format, bytes)
+                            .to_image_data(renderer.clone())
+                            .ok()
+                    })
                 };
                 if let Some(image) = image {
                     let area = bounds_of(origin, rect);
@@ -362,7 +406,9 @@ mod tests {
         AvailableSpace, ImageFormat, ParentElement, TestAppContext, div, point, px, size,
     };
 
-    use super::{FALLBACK_FAMILY, copy_text, mail_canvas, picture_format, resolve_family, shapes};
+    use super::{
+        FALLBACK_FAMILY, Lru, copy_text, mail_canvas, picture_format, resolve_family, shapes,
+    };
     use crate::layout::{Color, Font, Item, Layout, Rect, Side};
 
     const BLUE: Color = Color {
@@ -445,6 +491,29 @@ mod tests {
         );
         // Without the twin, the system font.
         assert_eq!(resolve_family("Arial", &[]), FALLBACK_FAMILY);
+    }
+
+    #[test]
+    fn the_picture_cache_drops_the_least_recently_used_and_hands_them_back() {
+        let mut cache: Lru<&str> = Lru::default();
+        for key in 1..=4u64 {
+            cache.get_or_insert_with(key, || Some("img"));
+        }
+        // 1 is used again, so 2 and 3 are the oldest.
+        cache.get_or_insert_with(1, || panic!("1 is already there"));
+        let dropped = cache.trim(2);
+        assert_eq!(dropped.len(), 2);
+        assert!(cache.get_or_insert_with(1, || panic!("1 stays")).is_some());
+        assert!(cache.get_or_insert_with(4, || panic!("4 stays")).is_some());
+        // A picture that cannot be decoded is remembered too: no new try at every frame.
+        assert!(cache.get_or_insert_with(9, || None).is_none());
+        assert!(
+            cache
+                .get_or_insert_with(9, || panic!("a failure is cached"))
+                .is_none()
+        );
+        // Trimming never removes what is under the limit.
+        assert!(cache.trim(10).is_empty());
     }
 
     #[test]

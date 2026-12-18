@@ -1158,13 +1158,25 @@ impl MailView {
         ids
     }
 
-    /// The prepared document and completeness of the body of `id`, when it has one.
-    fn prepared(&self, id: &str) -> Option<(String, bool)> {
+    /// What the body of `id` is: `None` while it has not arrived, else whether it has a prepared
+    /// document and whether it is complete. Nothing is copied.
+    fn body_state(&self, id: &str) -> Option<(bool, bool)> {
+        let bodies = self.bodies.lock().ok()?;
+        match bodies.get(id)? {
+            Ok(body) => Some((body.prepared.is_some(), body.complete)),
+            // An error will not change by itself.
+            Err(_) => Some((false, true)),
+        }
+    }
+
+    /// The prepared document of `id`, copied: it can be megabytes, so ask only when a layout is
+    /// really wanted.
+    fn prepared_copy(&self, id: &str) -> Option<String> {
         let bodies = self.bodies.lock().ok()?;
         let Some(Ok(body)) = bodies.get(id) else {
             return None;
         };
-        Some((body.prepared.clone()?, body.complete))
+        body.prepared.clone()
     }
 
     fn ask_layout(
@@ -1195,19 +1207,24 @@ impl MailView {
         let settled = now.saturating_duration_since(self.width_seen.1) >= Duration::from_millis(60);
         let mut more = false;
         if let Some(id) = self.selected.clone() {
-            match self.prepared(&id) {
-                Some((prepared, complete)) => {
+            match self.body_state(&id) {
+                Some((true, complete)) => {
                     if width == 0 {
                         more = true;
                     } else if self.renders.needs(&id, width, complete) {
                         // A new mail is laid out at once; a resize waits until it settles.
                         if settled || self.renders.show(&id, now).is_none() {
-                            self.ask_layout(&id, prepared, complete, width, Priority::Now);
-                            changed = true;
+                            if let Some(prepared) = self.prepared_copy(&id) {
+                                self.ask_layout(&id, prepared, complete, width, Priority::Now);
+                                changed = true;
+                            }
                         }
                         more = true;
                     }
                 }
+                // Plain text or an error: no layout will come, nothing to wait for.
+                Some((false, _)) => {}
+                // The body has not arrived yet.
                 None => more = self.wanted.is_some(),
             }
             if width > 0 {
@@ -1221,9 +1238,10 @@ impl MailView {
                         .collect::<Vec<_>>()
                 });
                 for near in neighbours.collect::<Vec<_>>() {
-                    if let Some((prepared, complete)) = self.prepared(&near)
+                    if let Some((true, complete)) = self.body_state(&near)
                         && self.renders.needs(&near, width, complete)
                         && self.renders.show(&near, now).is_none()
+                        && let Some(prepared) = self.prepared_copy(&near)
                     {
                         self.ask_layout(&near, prepared, complete, width, Priority::Near);
                     }
@@ -2400,6 +2418,43 @@ mod tests {
         assert_eq!(shown(cx), 2);
         cx.simulate_input(" nothing like this");
         assert_eq!(shown(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_text_mail_leaves_nothing_to_wait_for(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        crate::demo::fill(&store, &bodies);
+        let (wanted, _requests) = tokio::sync::mpsc::unbounded_channel();
+        let kept = bodies.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            MailView::new(
+                store,
+                Some(wanted),
+                Arc::default(),
+                bodies,
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                window,
+                cx,
+            )
+        });
+        let step = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                // No browser in this test: neighbouring layouts fail at once instead of waiting.
+                view.engine = None;
+                view.pane_width.set(620.);
+                view.step(cx)
+            })
+        };
+        // demo-1 is plain text: no layout will ever be asked for it, so the pump can stop.
+        view.update(cx, |view, cx| view.select_message("demo-1".into(), cx));
+        assert!(!step(cx));
+        // A body that has not arrived yet is still waited for.
+        kept.lock().unwrap().remove("demo-1");
+        assert!(step(cx));
     }
 
     #[gpui_kit::test]

@@ -196,7 +196,8 @@ fn holds_blocks(element: ElementRef) -> bool {
 /// The `src` of the pictures worth fetching: `cid:` (sent along with the mail) and `https:`.
 /// At most 12, and not the 1-pixel ones that only tell the sender the mail was opened.
 pub fn image_sources(content_type: &str, content: &str) -> Vec<String> {
-    if !content_type.eq_ignore_ascii_case("html") || content.len() > RICH_LIMIT {
+    // The limit of the layout, not of the simplified copy: a mail laid out must get its pictures.
+    if !content_type.eq_ignore_ascii_case("html") || content.len() > crate::prepare::LIMIT {
         return Vec::new();
     }
     let document = Html::parse_document(content);
@@ -389,6 +390,15 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{image_sources, to_rich, to_text};
+
+    #[test]
+    fn pictures_are_found_in_mail_larger_than_the_simplified_limit() {
+        let html = format!(
+            "<p>{}</p><img src=\"cid:logo@1\" width=\"120\" height=\"30\">",
+            "x".repeat(600_000)
+        );
+        assert_eq!(image_sources("HTML", &html), ["cid:logo@1"]);
+    }
 
     #[test]
     fn a_picture_stays_only_as_a_fetched_data_url() {

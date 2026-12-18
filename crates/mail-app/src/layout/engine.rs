@@ -56,9 +56,16 @@ impl Queue {
     }
 }
 
+/// Perché un'impaginazione è fallita: per colpa di quella mail (troppo lenta, snapshot
+/// illeggibile) o perché la pagina o il browser non rispondono.
+pub(super) enum Failure {
+    Job(String),
+    Page(String),
+}
+
 /// Una pagina che sa impaginare una mail.
 pub(super) trait Page {
-    fn render(&mut self, html: &str, width: u32) -> impl Future<Output = Result<Layout, String>>;
+    fn render(&mut self, html: &str, width: u32) -> impl Future<Output = Result<Layout, Failure>>;
 }
 
 /// Chi sa aprire una pagina nuova.
@@ -68,7 +75,9 @@ pub(super) trait Opener {
 }
 
 /// Serve i lavori finché il canale è aperto. Se la pagina fallisce, la riapre una volta e
-/// riprova; se fallisce ancora il motore resta spento (ogni lavoro riceve un errore).
+/// riprova; se fallisce ancora il motore resta spento (ogni lavoro riceve un errore). Una mail
+/// che fallisce da sola (`Failure::Job`) non spegne il motore: ha il suo errore e la pagina si
+/// riapre per la prossima. I lavori che nessuno aspetta più si saltano.
 pub(super) async fn serve<O: Opener>(opener: O, mut jobs: mpsc::UnboundedReceiver<Job>) {
     let mut queue = Queue::default();
     let mut page: Option<O::P> = None;
@@ -84,11 +93,15 @@ pub(super) async fn serve<O: Opener>(opener: O, mut jobs: mpsc::UnboundedReceive
             queue.push(job);
         }
         let Some(job) = queue.pop() else { continue };
+        if job.reply.is_closed() {
+            continue;
+        }
         if off {
             let _ = job.reply.send(Err("layout engine off".into()));
             continue;
         }
         let mut answer = Err("no page".to_owned());
+        let mut alone = false;
         for _ in 0..2 {
             if page.is_none() {
                 match opener.open().await {
@@ -105,13 +118,20 @@ pub(super) async fn serve<O: Opener>(opener: O, mut jobs: mpsc::UnboundedReceive
                     answer = Ok(layout);
                     break;
                 }
-                Err(error) => {
+                Err(Failure::Job(error)) => {
+                    // Colpa della mail: niente nuovo tentativo, niente motore spento.
+                    answer = Err(error);
+                    page = None;
+                    alone = true;
+                    break;
+                }
+                Err(Failure::Page(error)) => {
                     answer = Err(error);
                     page = None;
                 }
             }
         }
-        off = answer.is_err();
+        off = answer.is_err() && !alone;
         let _ = job.reply.send(answer);
     }
 }
@@ -268,12 +288,12 @@ impl ChromePage {
 }
 
 impl Page for ChromePage {
-    async fn render(&mut self, html: &str, width: u32) -> Result<Layout, String> {
+    async fn render(&mut self, html: &str, width: u32) -> Result<Layout, Failure> {
         let snapshot = tokio::time::timeout(RENDER_TIMEOUT, self.snapshot(html, width))
             .await
-            .map_err(|_| "layout timed out".to_owned())?
-            .map_err(|error| error.to_string())?;
-        parse(&snapshot, width as f32)
+            .map_err(|_| Failure::Job("layout timed out".to_owned()))?
+            .map_err(|error| Failure::Page(error.to_string()))?;
+        parse(&snapshot, width as f32).map_err(Failure::Job)
     }
 }
 
@@ -343,10 +363,13 @@ mod tests {
     }
 
     impl Page for FakePage {
-        async fn render(&mut self, _html: &str, width: u32) -> Result<Layout, String> {
+        async fn render(&mut self, html: &str, width: u32) -> Result<Layout, Failure> {
             self.renders.set(self.renders.get() + 1);
+            if html == "bad" {
+                return Err(Failure::Job("this mail cannot be laid out".into()));
+            }
             if self.fail {
-                return Err("protocol error".into());
+                return Err(Failure::Page("protocol error".into()));
             }
             Ok(Layout {
                 width: width as f32,
@@ -407,6 +430,43 @@ mod tests {
         );
         assert_eq!(*opened.borrow(), 2);
         assert_eq!(renders.get(), 2);
+    }
+
+    #[test]
+    fn a_mail_that_fails_alone_does_not_turn_the_engine_off() {
+        let opened = Rc::new(RefCell::new(0));
+        let renders = Rc::new(Cell::new(0));
+        let (good, mut good_answer) = job("a", "x", Priority::Now);
+        let (bad, mut bad_answer) = job("b", "bad", Priority::Now);
+        run(
+            FakeOpener {
+                fail: false,
+                opened: opened.clone(),
+                renders,
+            },
+            vec![good, bad],
+        );
+        // Il più recente (b) è il brutto: fallisce da solo, poi a si impagina lo stesso.
+        assert!(bad_answer.try_recv().unwrap().is_err());
+        assert!(good_answer.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_request_nobody_waits_for_is_not_rendered() {
+        let renders = Rc::new(Cell::new(0));
+        let (gone, gone_answer) = job("a", "x", Priority::Near);
+        drop(gone_answer);
+        let (wanted, mut wanted_answer) = job("b", "y", Priority::Now);
+        run(
+            FakeOpener {
+                fail: false,
+                opened: Rc::new(RefCell::new(0)),
+                renders: renders.clone(),
+            },
+            vec![gone, wanted],
+        );
+        assert!(wanted_answer.try_recv().unwrap().is_ok());
+        assert_eq!(renders.get(), 1);
     }
 
     #[test]

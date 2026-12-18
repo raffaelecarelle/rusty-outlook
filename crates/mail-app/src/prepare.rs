@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use scraper::{ElementRef, Html, Node, Selector};
 
 /// Longest HTML laid out; a bigger mail shows as plain text.
-const LIMIT: usize = 1_500_000;
+pub const LIMIT: usize = 1_500_000;
 
 /// What the page may load: nothing, except `data:` pictures. Styles and the mail's own inline
 /// styles run, so its layout is its own.
