@@ -184,6 +184,11 @@ pub(crate) async fn open(
     Ok((channel.control, channel.events))
 }
 
+/// Opens a WebSocket to a tab or to the browser itself, to send commands (no events).
+pub async fn open_tab(websocket_url: &str) -> Result<TabControl> {
+    open(websocket_url, false).await.map(|(control, _)| control)
+}
+
 /// A downloaded picture arrives as one base64 frame, up to the 60 MiB download cap.
 const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
 

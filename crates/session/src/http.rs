@@ -95,9 +95,38 @@ pub async fn list_targets(endpoint: &str) -> Result<Vec<Target>> {
     serde_json::from_slice(&body).map_err(|error| no_browser(error.to_string()))
 }
 
+/// The WebSocket address of the browser itself (not of a tab), from `/json/version`.
+pub async fn browser_websocket(endpoint: &str) -> Result<String> {
+    let no_browser = |reason: String| Error::NoBrowser {
+        endpoint: endpoint.to_owned(),
+        reason,
+    };
+    let body = get(endpoint, "/json/version").await.map_err(no_browser)?;
+    websocket_of(&body).map_err(no_browser)
+}
+
+fn websocket_of(version: &[u8]) -> std::result::Result<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(version).map_err(|e| e.to_string())?;
+    value["webSocketDebuggerUrl"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "no webSocketDebuggerUrl".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_browser_websocket_from_version() {
+        let body =
+            br#"{"Browser":"X","webSocketDebuggerUrl":"ws://127.0.0.1:9/devtools/browser/abc"}"#;
+        assert_eq!(
+            websocket_of(body).unwrap(),
+            "ws://127.0.0.1:9/devtools/browser/abc"
+        );
+        assert!(websocket_of(b"{}").is_err());
+    }
 
     #[test]
     fn splits_header_from_body() {

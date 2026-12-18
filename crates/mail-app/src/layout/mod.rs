@@ -2,6 +2,7 @@
 //! posizionati. Il pittore (`canvas`) lo disegna, il lettore (`snapshot`) lo ricava dallo
 //! snapshot del DOM.
 
+pub mod engine;
 pub mod snapshot;
 
 /// Altezza massima di una mail: oltre, il layout viene tagliato (`Layout::truncated`).
