@@ -699,7 +699,9 @@ async fn serve(
                 let images = if wanted.is_empty() {
                     Default::default()
                 } else {
-                    images::load(mail, &id, &wanted, &listed).await
+                    // Until the cache-first flow (see `images::load`), wait for all of them.
+                    let wait = std::time::Duration::from_secs(20);
+                    images::load(mail, &id, &wanted, &listed, wait, wait, |_| {}).await
                 };
                 Ok(message
                     .body

@@ -12,6 +12,7 @@ mod layout;
 mod login;
 mod notify;
 mod people;
+mod prepare;
 mod settings;
 mod sync;
 mod view;

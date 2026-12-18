@@ -563,6 +563,37 @@ mod tests {
         assert_eq!(size, Some((40., 30.)));
     }
 
+    #[test]
+    #[ignore = "needs a Chromium on port 9444"]
+    fn a_prepared_mail_keeps_its_looks_under_the_policy() {
+        let html = format!(
+            "<style>.card{{width:600px;margin:0 auto;background:#e8f1ff;border-radius:16px}}\
+             @media (max-width:480px){{.card{{width:100px}}}}</style>\
+             <div class=card style=\"padding:10px\"><p>Ciao</p>\
+             <img src=\"cid:logo\"></div>"
+        );
+        let images = std::collections::HashMap::from([(
+            "cid:logo".to_owned(),
+            format!("data:image/png;base64,{PNG}"),
+        )]);
+        let prepared = crate::prepare::prepare("HTML", &html, &images).unwrap();
+        let chrome = Chrome::start();
+        let engine = chrome.engine();
+        let layout = lay_out(&engine, "a", &prepared, 620);
+        let card = layout.items.iter().find_map(|item| match item {
+            Item::Box { rect, radii, .. } if radii[0] == 16. => Some(rect.w),
+            _ => None,
+        });
+        // 600 px of content and 10 px of padding on each side.
+        assert_eq!(card, Some(620.));
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Image { rect, .. } if rect.w == 40.))
+        );
+    }
+
     /// Impagina l'HTML dato con un ascoltatore locale a guardia: rende le richieste arrivate.
     fn spied_requests(html: impl Fn(&str) -> String) -> Vec<String> {
         use std::io::Read;
